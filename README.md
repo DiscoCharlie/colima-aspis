@@ -1,6 +1,6 @@
-# Colima container isolation prototype
+# Aspis for Colima
 
-This Apple Silicon lab runs Docker on Colima with Sysbox Community Edition as the default OCI runtime. Use it with trusted test fixtures. It leaves the ordinary Docker context alone and destroys its own VM and container data when it finishes. The log directory printed at startup is retained.
+Aspis is a container isolation prototype for Colima on Apple Silicon. It runs Docker with Sysbox Community Edition as the default OCI runtime. Use it with trusted test fixtures. It leaves the ordinary Docker context alone and destroys its own VM and container data when it finishes. The log directory printed at startup is retained.
 
 Run `sh verify.sh` with Colima, Lima and the Docker CLI installed. The lab downloads a Colima guest image as needed, a checksum-pinned Sysbox 0.7.2 package, and a digest-pinned Alpine image. The profile disables macOS filesystem shares, SSH agent forwarding and automatic guest port forwarding. The test containers have no network. The guest itself retains networking for provisioning.
 
