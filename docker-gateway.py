@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Restricted Docker endpoint for one disposable Colima VM."""
 
+import argparse
 import http.client
 import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from socketserver import ThreadingMixIn, UnixStreamServer
 from urllib.parse import parse_qsl, quote, urlencode
 
@@ -28,6 +31,21 @@ HOST_DEFAULTS = {
 
 class Denied(ValueError):
     pass
+
+
+class ManagedPolicy:
+    def __init__(self, reader, snapshot):
+        self.reader = reader
+        self.applied_hosts = snapshot.read_bytes()
+
+    def matches(self):
+        if not self.applied_hosts:
+            return False
+        try:
+            result = subprocess.run([self.reader], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0 and result.stdout == self.applied_hosts
 
 
 def neutral(value):
@@ -114,10 +132,11 @@ def local_image_id(upstream, reference):
 class Gateway(ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, upstream, image, image_id):
+    def __init__(self, path, upstream, image, image_id, managed_policy=None):
         self.upstream = upstream
         self.image = image
         self.image_id = image_id
+        self.managed_policy = managed_policy
         self.containers = set()
         self.lock = threading.Lock()
         super().__init__(path, Request)
@@ -218,6 +237,9 @@ class Request(BaseHTTPRequestHandler):
 
     def proxy(self):
         try:
+            managed_policy = self.server.managed_policy
+            if managed_policy is not None and not managed_policy.matches():
+                raise Denied("forced registry policy is unavailable or changed; restart with the current policy")
             target, body, action = self.route()
         except (ValueError, RecursionError) as error:
             message = str(error) if isinstance(error, Denied) else "invalid request"
@@ -269,9 +291,17 @@ class Request(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or not re.fullmatch(rf"[^@]+@{IMAGE_ID}", sys.argv[3]):
-        sys.exit("Usage: docker-gateway.py LISTEN_SOCKET ENGINE_SOCKET IMAGE@sha256:DIGEST")
-    listen, engine, image = sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("listen")
+    parser.add_argument("engine")
+    parser.add_argument("image")
+    parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_HOSTS"))
+    args = parser.parse_args()
+    if not re.fullmatch(rf"[^@]+@{IMAGE_ID}", args.image):
+        parser.error("image must be a reference pinned by SHA-256 digest")
+    managed_policy = ManagedPolicy(*args.managed_policy) if args.managed_policy else None
+    if managed_policy is not None and not managed_policy.matches():
+        sys.exit("Colima gateway: forced registry policy is unavailable or changed")
     os.umask(0o177)
-    with Gateway(listen, engine, image, local_image_id(engine, image)) as gateway:
+    with Gateway(args.listen, args.engine, args.image, local_image_id(args.engine, args.image), managed_policy) as gateway:
         gateway.serve_forever()

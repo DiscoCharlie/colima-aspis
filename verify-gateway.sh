@@ -11,8 +11,14 @@ fi
 outside=$(engine create --network=none --name outside-gateway "$image" true)
 
 gateway_socket="$work/gateway.sock"
-python3 "$source_dir/docker-gateway.py" "$gateway_socket" "$COLIMA_HOME/$profile/docker.sock" "$image" \
-    > "$work/gateway.log" 2>&1 &
+start_gateway() {
+    exec python3 "$source_dir/docker-gateway.py" "$gateway_socket" "$COLIMA_HOME/$profile/docker.sock" "$image" "$@"
+}
+if [ -n "$managed_reader" ]; then
+    start_gateway --managed-policy "$managed_reader" "$work/registry-hosts" > "$work/gateway.log" 2>&1 &
+else
+    start_gateway > "$work/gateway.log" 2>&1 &
+fi
 gateway_pid=$!
 
 managed() { docker --host "unix://$gateway_socket" "$@"; }

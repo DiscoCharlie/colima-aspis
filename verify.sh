@@ -3,8 +3,14 @@ set -eu
 
 gateway_mode=false
 gateway_pid=
+hold_gateway=false
 host_access=false
 host_probe_pid=
+managed_reader=
+if [ "${1-}" = --hold ]; then
+    hold_gateway=true
+    shift
+fi
 if [ "$#" -eq 1 ] && [ "$1" = --host-access ]; then
     host_access=true
     gateway_mode=true
@@ -15,8 +21,12 @@ elif [ "${1-}" = --gateway ]; then
 fi
 case "$#:${1-}" in
     '0:'|1:--registry-policy|1:--managed-registry-policy) ;;
-    *) printf '%s\n' 'Usage: sh verify.sh [--gateway] [--registry-policy|--managed-registry-policy]' '       sh verify.sh --host-access' >&2; exit 2 ;;
+    *) printf '%s\n' 'Usage: sh verify.sh [--gateway] [--registry-policy|--managed-registry-policy]' '       sh verify.sh --host-access' '       sh verify.sh --hold --gateway --managed-registry-policy' >&2; exit 2 ;;
 esac
+if [ "$hold_gateway" = true ] && { [ "$gateway_mode" != true ] || [ "${1-}" != --managed-registry-policy ]; }; then
+    printf '%s\n' 'Use --hold with --gateway --managed-registry-policy.' >&2
+    exit 2
+fi
 
 if [ "$(uname -sm)" != 'Darwin arm64' ]; then
     printf '%s\n' 'This profile requires an Apple Silicon Mac.' >&2
@@ -37,7 +47,12 @@ case "${1-}" in
         swift "$source_dir/managed-registry.swift" --validate-sample "$source_dir/colima-registry.mobileconfig" > "$work/registry-hosts"
         ;;
     --managed-registry-policy)
-        swift "$source_dir/managed-registry.swift" > "$work/registry-hosts"
+        managed_reader='/Library/Application Support/Aspis/bin/aspis-managed-registry'
+        if [ ! -x "$managed_reader" ]; then
+            managed_reader="$work/read-managed-registry"
+            swiftc "$source_dir/managed-registry.swift" -o "$managed_reader"
+        fi
+        "$managed_reader" > "$work/registry-hosts"
         ;;
 esac
 
@@ -129,6 +144,11 @@ fi
 
 if [ "$gateway_mode" = true ]; then
     . "$source_dir/verify-gateway.sh"
+    if [ "$hold_gateway" = true ]; then
+        printf '%s\n' 'The managed gateway will stay open for the policy-change check. Press Ctrl-C to clean up.'
+        printf 'Check from a second terminal with env -u DOCKER_CONTEXT -u DOCKER_HOST docker --host unix://%s ps\n' "$gateway_socket"
+        wait "$gateway_pid"
+    fi
     exit 0
 fi
 
