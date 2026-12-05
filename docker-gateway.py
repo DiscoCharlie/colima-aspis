@@ -22,6 +22,10 @@ from urllib.parse import parse_qsl, quote, urlencode
 
 
 IMAGE_ID = r"sha256:[a-f0-9]{64}"
+REPOSITORY = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
+)
 CONTAINER_ID = r"[a-f0-9]{64}"
 TARGET = re.compile(r"(/v1\.[0-9]{1,3})?(/[a-zA-Z0-9/_.-]+)")
 CONTAINER = re.compile(rf"/containers/({CONTAINER_ID})(?:/(json|logs|start|wait|stop))?")
@@ -191,6 +195,41 @@ class ManagedContainers:
             self.db.close()
 
 
+class RepositoryContainers:
+    def __init__(self, path, images):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS containers (id TEXT NOT NULL PRIMARY KEY, "
+                        "owner TEXT NOT NULL, reference TEXT NOT NULL, image_id TEXT NOT NULL)")
+        self.images = images
+
+    def image(self, container_id, owner):
+        with self.lock:
+            row = self.db.execute("SELECT reference, image_id FROM containers WHERE id = ? AND owner = ?",
+                                  (container_id, owner)).fetchone()
+        return row if row and row[0] in self.images else None
+
+    def contains(self, container_id, owner):
+        return self.image(container_id, owner) is not None
+
+    def ids(self, owner):
+        with self.lock:
+            rows = self.db.execute("SELECT id, reference FROM containers WHERE owner = ?", (owner,))
+            return [container_id for container_id, reference in rows if reference in self.images]
+
+    def add(self, container_id, owner, image):
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO containers VALUES (?, ?, ?, ?)", (container_id, owner, *image))
+
+    def discard(self, container_id, owner):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM containers WHERE id = ? AND owner = ?", (container_id, owner))
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+
 def neutral(value):
     # The CLI serializes unused options as empty values, false, or zero.
     return value in (None, False, "", [], {})
@@ -245,9 +284,9 @@ def approved_create(body, images):
         else:
             raise Denied(f"container option {key} is disabled")
 
-    output["Image"] = images[reference]
+    output["Image"] = reference
     output["HostConfig"] = {"Runtime": "sysbox-runc", "NetworkMode": "none", "LogConfig": {"Type": "local"}}
-    return json.dumps(output).encode(), reference
+    return output
 
 
 class DockerConnection(http.client.HTTPConnection):
@@ -276,20 +315,58 @@ def local_image_id(upstream, reference):
         connection.close()
 
 
+class RepositoryImages:
+    def __init__(self, upstream, docker, prefixes):
+        self.upstream = upstream
+        self.command = [docker, "--host", f"unix://{upstream}", "pull", "--quiet"]
+        self.prefixes = prefixes
+        self.pulls = threading.BoundedSemaphore(2)
+
+    def __contains__(self, reference):
+        repository, _, digest = reference.partition("@")
+        if not re.fullmatch(IMAGE_ID, digest) or not REPOSITORY.fullmatch(repository):
+            return False
+        hostname, path = repository.split("/", 1)
+        if len(hostname) > 253 or len(path) > 255:
+            return False
+        # Docker Hub inserts library/ into single-component names.
+        if hostname in {"docker.io", "index.docker.io"} and "/" not in path:
+            return False
+        return any(repository == prefix or repository.startswith(prefix + "/") for prefix in self.prefixes)
+
+    def resolve(self, reference):
+        if not self.pulls.acquire(blocking=False):
+            raise Denied("too many image checks in progress; try again", "image_check_limit")
+        try:
+            subprocess.run([*self.command, reference], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=120, check=True)
+            return local_image_id(self.upstream, reference)
+        except (OSError, subprocess.SubprocessError, ValueError, http.client.HTTPException) as error:
+            raise Denied("approved digest could not be pulled and verified by Docker", "image_unavailable") from error
+        finally:
+            self.pulls.release()
+
+
 class Gateway(ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
     request_queue_size = 32
 
     def __init__(self, path, upstream, images, managed_policy=None,
-                 ownership_path=None, ownership_dir=None, socket_gid=None):
+                 ownership_path=None, ownership_dir=None, socket_gid=None, repository_images=None):
         self.upstream = upstream
         self.images = images
+        self.repository_images = repository_images
+        self.repository_store = None
         self.managed_policy = managed_policy
         self.peers = DarwinPeers(socket_gid) if socket_gid is not None else None
         self.limits = ConnectionLimits()
         self.audit = AuditLog()
         self.stores = {}
         try:
+            if repository_images is not None:
+                self.repository_store = RepositoryContainers(ownership_dir / "repository-containers.sqlite3",
+                                                             repository_images)
+                self.stores[None] = self.repository_store
             for reference in images:
                 database = ownership_path
                 if ownership_dir is not None:
@@ -402,6 +479,7 @@ class Request(BaseHTTPRequestHandler):
         method = self.command
         action = ""
         store = None
+        container_id = None
         if method in {"GET", "HEAD"} and path == "/_ping" and not query:
             pass
         elif method == "GET" and path == "/containers/json" and query.keys() <= {"all"} and query.get("all", "0") in {"0", "1"}:
@@ -429,6 +507,8 @@ class Request(BaseHTTPRequestHandler):
                 action = "remove"
             elif operation == "wait":
                 action = "wait"
+            elif operation == "start" and store is self.server.repository_store:
+                action = "start"
 
         if action == "create":
             if not length or self.headers.get_content_type() != "application/json":
@@ -436,14 +516,14 @@ class Request(BaseHTTPRequestHandler):
             raw_body = self.rfile.read(length)
             if len(raw_body) != length:
                 raise Denied("incomplete request body")
-            body, reference = approved_create(raw_body, self.server.images)
-            store = self.server.stores[reference]
+            body = approved_create(raw_body, self.server.repository_images or self.server.images)
+            store = self.server.repository_store or self.server.stores[body["Image"]]
         elif length:
             raise Denied("this operation does not accept a body")
         else:
             body = None
         target = (version or "") + path + ("?" + urlencode(query) if query else "")
-        return target, body, action, store
+        return target, body, action, store, container_id
 
     @staticmethod
     def container_query(method, operation, query):
@@ -500,10 +580,25 @@ class Request(BaseHTTPRequestHandler):
     def proxy(self):
         uid, owner = self.client_address
         try:
-            target, body, action, store = self.route()
-            managed_policy = self.server.managed_policy
-            if managed_policy is not None and not managed_policy.matches():
-                raise Denied("forced policy is unavailable or changed; restart with the current policy", "managed_policy")
+            target, body, action, store, container_id = self.route()
+            self.check_policy()
+            image = None
+            if store is not None and store is self.server.repository_store and action in {"create", "start"}:
+                if action == "create":
+                    reference, original_id = body["Image"], None
+                else:
+                    record = store.image(container_id, owner)
+                    if record is None:
+                        raise Denied("container is no longer managed by this account", "ownership")
+                    reference, original_id = record
+                resolved_id = self.server.repository_images.resolve(reference)
+                self.check_policy()
+                if original_id is not None and original_id != resolved_id:
+                    raise Denied("registry digest no longer resolves to the original image", "image_unavailable")
+                image = reference, resolved_id
+            if action == "create":
+                body["Image"] = image[1] if image else self.server.images[body["Image"]]
+                body = json.dumps(body).encode()
         except (ValueError, RecursionError) as error:
             message = str(error) if isinstance(error, Denied) else "invalid request"
             self.server.audit.event(uid, 403, error.reason if isinstance(error, Denied) else "malformed")
@@ -534,12 +629,15 @@ class Request(BaseHTTPRequestHandler):
                 container_id = result.get("Id", "")
                 if not re.fullmatch(CONTAINER_ID, container_id):
                     raise ValueError("invalid container ID from Docker")
-                store.add(container_id, owner)
+                if image is None:
+                    store.add(container_id, owner)
+                else:
+                    store.add(container_id, owner, image)
                 self.server.audit.event(uid, 201, "container_created")
                 self.reply(201, result)
                 return
             if action == "remove" and response.status == 204:
-                store.discard(target.split("?", 1)[0].rsplit("/", 1)[1], owner)
+                store.discard(container_id, owner)
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() in RESPONSE_HEADERS:
@@ -556,6 +654,11 @@ class Request(BaseHTTPRequestHandler):
             if waiting:
                 self.server.limits.release(uid, wait=True)
 
+    def check_policy(self):
+        policy = self.server.managed_policy
+        if policy is not None and not policy.matches():
+            raise Denied("forced policy is unavailable or changed; restart with the current policy", "managed_policy")
+
     do_GET = do_HEAD = do_POST = do_DELETE = proxy
 
 
@@ -563,7 +666,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("listen")
     parser.add_argument("engine")
-    parser.add_argument("images", nargs="+")
+    parser.add_argument("images", nargs="*")
+    parser.add_argument("--repository-prefix", action="append", default=[])
+    parser.add_argument("--docker-cli", type=Path)
     parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_POLICY"))
     parser.add_argument("--service-policy", action="store_true")
     storage = parser.add_mutually_exclusive_group()
@@ -571,6 +676,14 @@ if __name__ == "__main__":
     storage.add_argument("--ownership-dir", type=Path)
     parser.add_argument("--socket-gid", type=int)
     args = parser.parse_args()
+    if args.repository_prefix:
+        if (args.images or not args.service_policy or args.ownership_dir is None or args.socket_gid is None
+                or args.docker_cli is None or not args.docker_cli.is_absolute()
+                or not 1 <= len(args.repository_prefix) <= 16
+                or not all(REPOSITORY.fullmatch(prefix) for prefix in args.repository_prefix)):
+            parser.error("repository prefixes require the managed service, ownership directory, socket group and Docker CLI")
+    elif not args.images or args.docker_cli is not None:
+        parser.error("provide approved digest pins or managed repository prefixes")
     if (len(args.images) > 16 or len(set(args.images)) != len(args.images)
             or not all(re.fullmatch(rf"[^@]+@{IMAGE_ID}", image) for image in args.images)):
         parser.error("provide 1–16 distinct image references pinned by SHA-256 digest")
@@ -586,8 +699,9 @@ if __name__ == "__main__":
         sys.exit("Colima gateway: forced policy is unavailable or changed")
     os.umask(0o177)
     images = {image: local_image_id(args.engine, image) for image in args.images}
+    repositories = RepositoryImages(args.engine, args.docker_cli, args.repository_prefix) if args.repository_prefix else None
     with Gateway(args.listen, args.engine, images, managed_policy, args.ownership_db,
-                 args.ownership_dir, args.socket_gid) as gateway:
+                 args.ownership_dir, args.socket_gid, repository_images=repositories) as gateway:
         if args.socket_gid is not None:
             os.chown(args.listen, -1, args.socket_gid)
             os.chmod(args.listen, 0o660)

@@ -5,6 +5,7 @@ let domain = "org.example.colima.registry-policy"
 let key = "AllowedRegistryHosts"
 let serviceKey = "AspisServicePolicy"
 let hostname = #"\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\z"#
+let repository = #"\A[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*\z"#
 
 func reject(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -43,20 +44,23 @@ func sampleSettings(_ sample: String, key: String) -> [String: Any] {
     }
 }
 
+func registryHost(for name: String) -> String? {
+    let parts = name.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+    guard parts.count == 2, isHostname(String(parts[0])), parts[1].utf8.count <= 255,
+          parts[1].range(of: repository, options: .regularExpression) != nil else {
+        return nil
+    }
+    let registry = String(parts[0])
+    return ["docker.io", "index.docker.io"].contains(registry) ? "registry-1.docker.io" : registry
+}
+
 func validateApprovedImage(_ image: String, allowedHosts: [String], field: String) {
-    let repository = #"\A[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*\z"#
     let digest = #"\Asha256:[a-f0-9]{64}\z"#
     let imageParts = image.components(separatedBy: "@")
-    let nameParts = imageParts[0].split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-    guard imageParts.count == 2, nameParts.count == 2,
-          isHostname(String(nameParts[0])), nameParts[1].utf8.count <= 255,
-          nameParts[1].range(of: repository, options: .regularExpression) != nil,
+    guard imageParts.count == 2, let catalogHost = registryHost(for: imageParts[0]),
           imageParts[1].range(of: digest, options: .regularExpression) != nil else {
         reject("\(field) must be a digest-pinned image reference with a registry hostname.")
     }
-
-    let registry = String(nameParts[0])
-    let catalogHost = ["docker.io", "index.docker.io"].contains(registry) ? "registry-1.docker.io" : registry
     guard allowedHosts.contains(catalogHost) else {
         reject("The approved image registry must be in RegistryHosts.")
     }
@@ -67,8 +71,8 @@ func writeServicePolicy(_ value: Any?) {
           let version = policy["Version"] as? NSNumber,
           CFGetTypeID(version) == CFNumberGetTypeID(),
           ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)),
-          version == 1 || version == 2 else {
-        reject("AspisServicePolicy must specify integer Version 1 or 2.")
+          version == 1 || version == 2 || version == 3 else {
+        reject("AspisServicePolicy must specify integer Version 1, 2, or 3.")
     }
     guard let hosts = policy["RegistryHosts"] as? [String] else {
         reject("RegistryHosts must be an array of strings.")
@@ -85,7 +89,7 @@ func writeServicePolicy(_ value: Any?) {
         }
         validateApprovedImage(image, allowedHosts: allowedHosts, field: "ApprovedImage")
         output["approvedImage"] = image
-    } else {
+    } else if version == 2 {
         guard Set(policy.keys) == ["Version", "RegistryHosts", "ApprovedImages"] else {
             reject("AspisServicePolicy Version 2 requires exactly Version, RegistryHosts, and ApprovedImages.")
         }
@@ -97,6 +101,23 @@ func writeServicePolicy(_ value: Any?) {
             validateApprovedImage(image, allowedHosts: allowedHosts, field: "ApprovedImages[\(index)]")
         }
         output["approvedImages"] = images.sorted()
+    } else {
+        guard Set(policy.keys) == ["Version", "RegistryHosts", "ApprovedRepositoryPrefixes"] else {
+            reject("AspisServicePolicy Version 3 requires exactly Version, RegistryHosts, and ApprovedRepositoryPrefixes.")
+        }
+        guard let prefixes = policy["ApprovedRepositoryPrefixes"] as? [String], (1...16).contains(prefixes.count),
+              Set(prefixes).count == prefixes.count else {
+            reject("ApprovedRepositoryPrefixes must be an array of 1 to 16 distinct repository prefixes.")
+        }
+        for (index, prefix) in prefixes.enumerated() {
+            guard let catalogHost = registryHost(for: prefix) else {
+                reject("ApprovedRepositoryPrefixes[\(index)] must contain a registry hostname and repository path without a tag or digest.")
+            }
+            guard allowedHosts.contains(catalogHost) else {
+                reject("The registry in ApprovedRepositoryPrefixes[\(index)] must be in RegistryHosts.")
+            }
+        }
+        output["approvedRepositoryPrefixes"] = prefixes.sorted()
     }
 
     do {

@@ -27,6 +27,7 @@ READER = INSTALL / "bin/aspis-managed-registry"
 PROFILE = "aspis"
 STOP = threading.Event()
 IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}")
+REPOSITORY_PREFIX = re.compile(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+/[a-z0-9][a-z0-9._/-]*")
 
 
 def protected_path(path, owner, kind):
@@ -91,25 +92,30 @@ def policy_inputs(snapshot):
     if not isinstance(policy, dict) or type(policy.get("version")) is not int:
         raise ValueError("invalid service policy snapshot")
     if policy["version"] == 1 and set(policy) == {"version", "registryHosts", "approvedImage"}:
-        images = [policy["approvedImage"]]
+        references = [policy["approvedImage"]]
     elif policy["version"] == 2 and set(policy) == {"version", "registryHosts", "approvedImages"}:
-        images = policy["approvedImages"]
+        references = policy["approvedImages"]
+    elif policy["version"] == 3 and set(policy) == {"version", "registryHosts", "approvedRepositoryPrefixes"}:
+        references = policy["approvedRepositoryPrefixes"]
     else:
         raise ValueError("invalid service policy snapshot")
 
     hosts = policy["registryHosts"]
-    if (not isinstance(images, list) or not 1 <= len(images) <= 16
-            or not all(isinstance(image, str) and IMAGE_REF.fullmatch(image) for image in images)
-            or len(set(images)) != len(images)
+    repository_mode = policy["version"] == 3
+    pattern = REPOSITORY_PREFIX if repository_mode else IMAGE_REF
+    if (not isinstance(references, list) or not 1 <= len(references) <= 16
+            or not all(isinstance(reference, str) and pattern.fullmatch(reference) for reference in references)
+            or len(set(references)) != len(references)
             or not isinstance(hosts, list) or not hosts
             or not all(isinstance(host, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]+", host) for host in hosts)):
         raise ValueError("invalid service policy snapshot")
-    for image in images:
-        image_host = image.split("/", 1)[0]
+    for reference in references:
+        image_host = reference.split("/", 1)[0]
         catalog_host = "registry-1.docker.io" if image_host in {"docker.io", "index.docker.io"} else image_host
         if catalog_host not in hosts:
             raise ValueError("approved image registry is not in the forced allowlist")
-    return images, "\n".join(hosts) + "\n"
+    images, prefixes = ([], references) if repository_mode else (references, [])
+    return images, prefixes, "\n".join(hosts) + "\n"
 
 
 def remove_listener():
@@ -169,7 +175,7 @@ def serve(env, gid):
         expected = read_policy(env)
         if not expected or STOP.is_set():
             raise ValueError("forced service policy is unavailable")
-        images, hosts = policy_inputs(expected)
+        images, prefixes, hosts = policy_inputs(expected)
         snapshot = STATE / "applied-service-policy.json"
         registry_hosts = STATE / "applied-registry-hosts"
         snapshot.write_bytes(expected)
@@ -181,6 +187,10 @@ def serve(env, gid):
         command = [TOOLS / "python3", "-I", INSTALL / "docker-gateway.py", SOCKET, raw, *images,
                    "--managed-policy", READER, snapshot, "--service-policy", "--ownership-dir", STATE,
                    "--socket-gid", str(gid)]
+        if prefixes:
+            command.extend(["--docker-cli", TOOLS / "docker"])
+            for prefix in prefixes:
+                command.extend(["--repository-prefix", prefix])
         with subprocess.Popen(command, cwd=STATE, env=env, stdin=subprocess.DEVNULL) as gateway:
             announced = False
             deadline = time.monotonic() + 45

@@ -86,6 +86,16 @@ class EndpointAccessTest(unittest.TestCase):
         limits.release(10)
         self.assertTrue(limits.acquire(10))
 
+    def test_repository_boundaries_require_fully_qualified_pinned_images(self):
+        images = gateway.RepositoryImages("/unused", "/unused", ["registry.example.org/approved", "docker.io/team"])
+        digest = "@sha256:" + "a" * 64
+        for repository in ("registry.example.org/approved", "registry.example.org/approved/team/image", "docker.io/team/app"):
+            self.assertIn(repository + digest, images)
+        for repository in ("registry.example.org/approved-other/image", "registry.example.org/approved/../image",
+                           "registry.example.org:5000/approved/image", "docker.io/team", "index.docker.io/team/app",
+                           "registry.example.org/approved/image:latest"):
+            self.assertNotIn(repository + digest, images)
+
     def test_gateway_separates_two_accounts_and_hides_legacy_rows(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="aspis-access.")))
         engine_socket, front = work / "engine", work / "front"

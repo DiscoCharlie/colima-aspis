@@ -130,3 +130,28 @@ grep -Fq 'use an approved image reference by digest' "$lab/revoked-image.log"
 docker --context colima-aspis inspect "$second_container" > /dev/null
 managed rm "$container" > /dev/null
 printf '%s\n' 'Removing one approval hid its existing container and denied new runs, while preserving its VM data.'
+
+stop_gateway
+swift managed-registry.swift --validate-service-profile jamf/aspis-repository.mobileconfig > "$lab/service-policy.json"
+cp "$lab/service-policy.json" "$lab/current-policy.json"
+start_gateway --docker-cli "$(command -v docker)" --repository-prefix docker.io/library/alpine
+[ -z "$(managed ps -aq)" ]
+repository_container=$(managed run -d "$image" true)
+new_approval=$(managed create "$second_image" true)
+managed start "$new_approval" > /dev/null
+printf '%s\n' 'Repository policy admitted both pinned releases without changing the Jamf fixture.'
+
+for denied in 'docker.io/library/alpine:latest' "${image%%@*}-other@${image#*@}"; do
+    if managed create "$denied" true > "$lab/reference-denied.log" 2>&1; then exit 1; fi
+    grep -Fq 'use an approved image reference by digest' "$lab/reference-denied.log"
+done
+stop_gateway
+start_gateway --docker-cli "$(command -v docker)" --repository-prefix docker.io/library/alpine
+managed inspect "$repository_container" > /dev/null
+docker --context colima-aspis image inspect "$image" > /dev/null
+colima ssh --profile aspis -- sudo systemctl stop squid
+if managed start "$repository_container" > "$lab/cached-start-denied.log" 2>&1; then exit 1; fi
+grep -Fq 'approved digest could not be pulled' "$lab/cached-start-denied.log"
+if managed create "$image" true > "$lab/cached-create-denied.log" 2>&1; then exit 1; fi
+grep -Fq 'approved digest could not be pulled' "$lab/cached-create-denied.log"
+printf '%s\n' 'Repository ownership survived restart. A cached image could not be created or started while registry access was down.'

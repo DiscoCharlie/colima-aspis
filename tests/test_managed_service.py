@@ -96,9 +96,28 @@ class ManagedServiceTest(unittest.TestCase):
         self.assertEqual((self.state / "applied-service-policy.json").read_bytes(), policy)
 
     def test_legacy_policy_still_prepares_a_single_approval(self):
-        images, hosts = service.policy_inputs(service_policy())
+        images, prefixes, hosts = service.policy_inputs(service_policy())
+        self.assertEqual(prefixes, [])
         self.assertEqual(images, ["docker.io/library/alpine@sha256:" + "a" * 64])
         self.assertEqual(hosts, "registry-1.docker.io\n")
+
+    def test_repository_policy_starts_gateway_without_preloading_images(self):
+        prefixes = ["registry.example.org/approved"]
+        policy = json.dumps({"version": 3, "registryHosts": ["registry.example.org"],
+                             "approvedRepositoryPrefixes": prefixes}).encode()
+        self.policy.side_effect = [policy, policy, b""]
+        gateway = MagicMock()
+        gateway.__enter__.return_value = gateway
+        gateway.poll.return_value = None
+        with patch.object(service.subprocess, "Popen", return_value=gateway) as start:
+            with self.assertRaisesRegex(ValueError, "changed or was withdrawn"):
+                service.serve(self.env, 20)
+        self.assertEqual(self.prepare.call_args.args[2], [])
+        command = start.call_args.args[0]
+        self.assertEqual(command[5], "--managed-policy")
+        self.assertEqual(command[-4:], ["--docker-cli", service.TOOLS / "docker",
+                                        "--repository-prefix", prefixes[0]])
+        self.assert_vm_stopped_with_data()
 
     def test_image_from_unlisted_registry_never_prepares_vm(self):
         self.policy.return_value = service_policy(hosts=("registry.example.org",))

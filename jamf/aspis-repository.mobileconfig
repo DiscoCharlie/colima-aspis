@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>org.example.colima.aspis.repository-policy.profile</string>
+    <key>PayloadUUID</key><string>DF41D16E-0DA3-42B2-A289-08CA3881CA7E</string>
+    <key>PayloadDisplayName</key><string>Aspis Repository Policy Pilot</string>
+    <key>PayloadDescription</key><string>Pilot sample using a public registry. Replace the hosts and repository prefixes with those of your controlled registry before production deployment.</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadIdentifier</key><string>org.example.colima.aspis.repository-policy.preferences</string>
+            <key>PayloadUUID</key><string>2D9D636D-B852-48E1-AE05-28064C8AC18B</string>
+            <key>PayloadDisplayName</key><string>Aspis Registry and Repository Admission</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>org.example.colima.registry-policy</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>AspisServicePolicy</key>
+                                <dict>
+                                    <key>Version</key><integer>3</integer>
+                                    <key>RegistryHosts</key>
+                                    <array>
+                                        <string>registry-1.docker.io</string>
+                                        <string>auth.docker.io</string>
+                                        <string>production.cloudfront.docker.com</string>
+                                    </array>
+                                    <key>ApprovedRepositoryPrefixes</key>
+                                    <array>
+                                        <string>docker.io/library/alpine</string>
+                                    </array>
+                                </dict>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>

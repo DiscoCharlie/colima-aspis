@@ -2,7 +2,7 @@
 # Run only through the service supervisor with its private Colima environment.
 set -eu
 
-[ "$#" -ge 2 ]
+[ "$#" -ge 1 ]
 policy=$1
 shift
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
