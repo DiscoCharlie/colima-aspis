@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>org.example.colima.registry-policy.profile</string>
+    <key>PayloadUUID</key><string>6A9B97C2-1E4E-483B-9FB6-72754ADF9CB8</string>
+    <key>PayloadDisplayName</key><string>Colima Registry Allowlist</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadIdentifier</key><string>org.example.colima.registry-policy.preferences</string>
+            <key>PayloadUUID</key><string>347ACCB3-9326-4E02-BA01-B1053277C23C</string>
+            <key>PayloadDisplayName</key><string>Colima Registry Policy</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>org.example.colima.registry-policy</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>AllowedRegistryHosts</key>
+                                <array>
+                                    <string>registry-1.docker.io</string>
+                                    <string>auth.docker.io</string>
+                                    <string>production.cloudfront.docker.com</string>
+                                </array>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>
