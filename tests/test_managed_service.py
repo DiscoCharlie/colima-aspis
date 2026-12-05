@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import socket
 import tempfile
 import unittest
@@ -13,13 +14,19 @@ service = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(service)
 
 
+def service_policy(digest="a", hosts=("registry-1.docker.io",)):
+    return json.dumps({
+        "version": 1,
+        "approvedImage": "docker.io/library/alpine@sha256:" + digest * 64,
+        "registryHosts": list(hosts),
+    }).encode()
+
+
 class ManagedServiceTest(unittest.TestCase):
     def setUp(self):
         work = self.enterContext(tempfile.TemporaryDirectory(prefix="aspis-test-", dir="/tmp"))
         self.state = Path(work)
         self.front = self.state / "front.sock"
-        (self.state / "service").mkdir()
-        (self.state / "service/approved-image").write_text("docker.io/library/alpine@sha256:" + "a" * 64)
         self.profile = self.state / "aspis"
         self.profile.mkdir()
         (self.profile / "colima.yaml").write_text("runtime: docker\n")
@@ -46,9 +53,9 @@ class ManagedServiceTest(unittest.TestCase):
         self.assertFalse(self.front.exists())
         self.assert_vm_stopped_with_data()
 
-    def test_changed_policy_withdraws_endpoint_before_terminating_gateway(self):
-        policy = b"registry-1.docker.io\n"
-        self.policy.side_effect = [policy, policy, b"registry.example.org\n"]
+    def test_image_rotation_withdraws_endpoint_before_terminating_gateway(self):
+        policy = service_policy()
+        self.policy.side_effect = [policy, policy, service_policy(digest="b")]
         events = []
         with socket.socket(socket.AF_UNIX) as live_socket:
             gateway = MagicMock()
@@ -57,6 +64,9 @@ class ManagedServiceTest(unittest.TestCase):
 
             def start(*args, **kwargs):
                 live_socket.bind(str(self.front))
+                command = args[0]
+                self.assertIn("--service-policy", command)
+                self.assertIn("docker.io/library/alpine@sha256:" + "a" * 64, command)
                 return gateway
 
             def terminate(_):
@@ -72,6 +82,16 @@ class ManagedServiceTest(unittest.TestCase):
             with patch.object(service.subprocess, "Popen", side_effect=start):
                 with self.assertRaisesRegex(ValueError, "changed or was withdrawn"):
                     service.serve(self.env, 20)
+        self.assert_vm_stopped_with_data()
+        self.assertEqual((self.state / "applied-registry-hosts").read_text(), "registry-1.docker.io\n")
+        self.assertEqual((self.state / "applied-service-policy.json").read_bytes(), policy)
+
+    def test_image_from_unlisted_registry_never_prepares_vm(self):
+        self.policy.return_value = service_policy(hosts=("registry.example.org",))
+        with self.assertRaisesRegex(ValueError, "approved image registry is not in the forced allowlist"):
+            service.serve(self.env, 20)
+        self.prepare.assert_not_called()
+        self.assertFalse(self.front.exists())
         self.assert_vm_stopped_with_data()
 
     def test_unexpected_frontend_file_is_preserved(self):

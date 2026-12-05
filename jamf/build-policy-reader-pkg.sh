@@ -23,7 +23,7 @@ mkdir -p "$staging/root/bin"
     -o "$staging/root/bin/aspis-managed-registry"
 
 set -- --root "$staging/root" --install-location '/Library/Application Support/Aspis' \
-    --identifier org.example.colima.aspis.policy-reader --version 0.1.0 --ownership recommended
+    --identifier org.example.colima.aspis.policy-reader --version 0.2.0 --ownership recommended
 if [ -n "$signing_identity" ]; then
     set -- "$@" --sign "$signing_identity"
 fi

@@ -4,6 +4,7 @@
 import fcntl
 import grp
 import hashlib
+import json
 import os
 import pwd
 import re
@@ -25,6 +26,7 @@ COLIMA = TOOLS / "colima"
 READER = INSTALL / "bin/aspis-managed-registry"
 PROFILE = "aspis"
 STOP = threading.Event()
+IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}")
 
 
 def protected_path(path, owner, kind):
@@ -61,7 +63,7 @@ def environment():
 
     for path in (COLIMA, TOOLS / "limactl", TOOLS / "docker", TOOLS / "python3", READER,
                  INSTALL / "service/aspis-service.py", INSTALL / "service/prepare-vm.sh",
-                 INSTALL / "service/approved-image", INSTALL / "docker-gateway.py",
+                 INSTALL / "docker-gateway.py",
                  INSTALL / "registry-policy.sh", INSTALL / "colima.yaml"):
         trusted_installed_file(path)
 
@@ -78,10 +80,28 @@ def environment():
 
 def read_policy(env):
     try:
-        result = subprocess.run([READER], env=env, capture_output=True, timeout=5)
+        result = subprocess.run([READER, "--read-service"], env=env, capture_output=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return b""
     return result.stdout if result.returncode == 0 else b""
+
+
+def policy_inputs(snapshot):
+    policy = json.loads(snapshot)
+    if not isinstance(policy, dict) or set(policy) != {"version", "registryHosts", "approvedImage"}:
+        raise ValueError("invalid service policy snapshot")
+    image = policy["approvedImage"]
+    hosts = policy["registryHosts"]
+    if (type(policy["version"]) is not int or policy["version"] != 1
+            or not isinstance(image, str) or not IMAGE_REF.fullmatch(image)
+            or not isinstance(hosts, list) or not hosts
+            or not all(isinstance(host, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]+", host) for host in hosts)):
+        raise ValueError("invalid service policy snapshot")
+    image_host = image.split("/", 1)[0]
+    catalog_host = "registry-1.docker.io" if image_host in {"docker.io", "index.docker.io"} else image_host
+    if catalog_host not in hosts:
+        raise ValueError("approved image registry is not in the forced allowlist")
+    return image, "\n".join(hosts) + "\n"
 
 
 def remove_listener():
@@ -136,24 +156,23 @@ def prepare(env, snapshot, image, expected):
 
 def serve(env, gid):
     raw = Path(env["COLIMA_HOME"]) / PROFILE / "docker.sock"
-    image = (INSTALL / "service/approved-image").read_text().strip()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}", image):
-        raise ValueError("approved-image must contain one registry-qualified SHA-256 reference")
-    snapshot = STATE / "applied-registry-hosts"
-    ownership = STATE / f"containers-{hashlib.sha256(image.encode()).hexdigest()}.sqlite3"
-
     remove_listener()
     try:
         expected = read_policy(env)
         if not expected or STOP.is_set():
-            raise ValueError("forced registry policy is unavailable")
+            raise ValueError("forced service policy is unavailable")
+        image, hosts = policy_inputs(expected)
+        snapshot = STATE / "applied-service-policy.json"
+        registry_hosts = STATE / "applied-registry-hosts"
+        ownership = STATE / f"containers-{hashlib.sha256(image.encode()).hexdigest()}.sqlite3"
         snapshot.write_bytes(expected)
-        prepare(env, snapshot, image, expected)
+        registry_hosts.write_text(hosts)
+        prepare(env, registry_hosts, image, expected)
         if STOP.is_set() or read_policy(env) != expected:
-            raise ValueError("forced registry policy changed during startup")
+            raise ValueError("forced service policy changed during startup")
 
         command = [TOOLS / "python3", "-I", INSTALL / "docker-gateway.py", SOCKET, raw, image,
-                   "--managed-policy", READER, snapshot, "--ownership-db", ownership,
+                   "--managed-policy", READER, snapshot, "--service-policy", "--ownership-db", ownership,
                    "--socket-gid", str(gid)]
         with subprocess.Popen(command, cwd=STATE, env=env, stdin=subprocess.DEVNULL) as gateway:
             announced = False
@@ -163,7 +182,7 @@ def serve(env, gid):
                     if gateway.poll() is not None:
                         raise ValueError("the Docker gateway exited")
                     if read_policy(env) != expected:
-                        raise ValueError("forced registry policy changed or was withdrawn")
+                        raise ValueError("forced service policy changed or was withdrawn")
                     if not announced:
                         if listener_ready(gid):
                             print(f"Aspis ready at {SOCKET}; policy SHA-256 {hashlib.sha256(expected).hexdigest()}", flush=True)

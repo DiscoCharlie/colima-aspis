@@ -25,7 +25,6 @@ for path in /Library '/Library/Application Support' "$app" "$app/service" "$app/
 done
 [ -f "$blueprint" ] && [ -x "$reader" ] || fail 'install the Aspis service package first'
 /usr/bin/plutil -lint "$blueprint"
-[ -f "$app/service/approved-image" ] || fail 'install the administrator-approved image reference'
 for executable in python3 colima limactl docker; do
     [ -x "$app/toolchain/bin/$executable" ] || fail 'install the Aspis toolchain package first'
 done
@@ -64,7 +63,7 @@ create_private_directory /private/var/db/aspis 700 "$primary_gid"
 create_private_directory /private/var/db/aspis/home 700 "$primary_gid"
 create_private_directory /private/var/db/aspis-gateway 750 "$client_gid"
 /usr/bin/sudo -n -u _aspis /usr/bin/env -i HOME=/private/var/db/aspis/home PATH=/usr/bin:/bin \
-    "$reader" > /dev/null || fail 'the service account must receive a valid forced registry policy'
+    "$reader" --read-service > /dev/null || fail 'the service account must receive a valid forced Aspis service policy'
 
 [ ! -L "$target" ] || fail 'unexpected LaunchDaemon symlink'
 /usr/bin/install -o root -g wheel -m 644 "$blueprint" "$target"

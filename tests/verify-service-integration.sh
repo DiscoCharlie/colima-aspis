@@ -29,8 +29,24 @@ trap 'test_code=$?; cleanup || test_code=1; exit "$test_code"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-image=docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
-swift managed-registry.swift --validate-sample colima-registry.mobileconfig > "$lab/policy"
+swift managed-registry.swift --validate-service-profile jamf/aspis-service.mobileconfig > "$lab/service-policy.json"
+image=$(python3 - "$lab/service-policy.json" "$lab/policy" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+policy = json.loads(Path(sys.argv[1]).read_bytes())
+Path(sys.argv[2]).write_text("\n".join(policy["registryHosts"]) + "\n")
+print(policy["approvedImage"])
+PY
+)
+cp "$lab/service-policy.json" "$lab/current-policy.json"
+cat > "$lab/read-policy" <<'READER'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --read-service ] || exit 1
+exec /bin/cat "$(dirname "$0")/current-policy.json"
+READER
+chmod 700 "$lab/read-policy"
 
 prepare() {
     if ! sh service/prepare-vm.sh "$lab/policy" "$image" < /dev/null > "$lab/$1.log" 2>&1; then
@@ -41,6 +57,7 @@ prepare() {
 
 start_gateway() {
     python3 docker-gateway.py "$lab/front.sock" "$COLIMA_HOME/aspis/docker.sock" "$image" \
+        --managed-policy "$lab/read-policy" "$lab/service-policy.json" --service-policy \
         --ownership-db "$lab/ownership.sqlite3" --socket-gid "$(id -g)" > "$lab/gateway.log" 2>&1 &
     gateway_pid=$!
     for count in 1 2 3 4 5; do
@@ -71,3 +88,17 @@ managed logs "$container" | awk '$1 == 0 && $2 > 0 {ok=1} END {exit !ok}'
 managed rm "$container" > /dev/null
 [ -z "$(managed ps -aq)" ]
 printf '%s\n' 'Restart preserved container data and gateway ownership. Registry denial and group socket permissions held.'
+
+python3 - "$lab/current-policy.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+policy = json.loads(path.read_bytes())
+policy["approvedImage"] = policy["approvedImage"].split("@", 1)[0] + "@sha256:" + "b" * 64
+path.write_text(json.dumps(policy, sort_keys=True, separators=(",", ":")) + "\n")
+PY
+if managed ps > "$lab/rotation-denied.log" 2>&1; then exit 1; fi
+grep -Fq 'forced policy is unavailable or changed' "$lab/rotation-denied.log"
+printf '%s\n' 'The managed gateway rejected requests after the fixture changed only the approved digest.'

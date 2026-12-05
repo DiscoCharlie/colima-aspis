@@ -29,8 +29,10 @@ for item in /Library '/Library/Application Support' "$install_root" "$install_ro
     esac
 done
 
-if [ -f "$reader" ] && [ -x "$reader" ] && "$reader" > /dev/null 2>&1; then
+if [ -f "$reader" ] && [ -x "$reader" ] && "$reader" --read-service > /dev/null 2>&1; then
     printf '%s\n' '<result>forced-policy-valid</result>'
+elif [ -f "$reader" ] && [ -x "$reader" ] && "$reader" > /dev/null 2>&1; then
+    printf '%s\n' '<result>forced-registry-policy-only</result>'
 else
     printf '%s\n' '<result>forced-policy-unavailable</result>'
 fi

@@ -35,18 +35,18 @@ class Denied(ValueError):
 
 
 class ManagedPolicy:
-    def __init__(self, reader, snapshot):
-        self.reader = reader
-        self.applied_hosts = snapshot.read_bytes()
+    def __init__(self, reader, snapshot, reader_args=()):
+        self.command = [reader, *reader_args]
+        self.applied = snapshot.read_bytes()
 
     def matches(self):
-        if not self.applied_hosts:
+        if not self.applied:
             return False
         try:
-            result = subprocess.run([self.reader], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            result = subprocess.run(self.command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             return False
-        return result.returncode == 0 and result.stdout == self.applied_hosts
+        return result.returncode == 0 and result.stdout == self.applied
 
 
 class ManagedContainers:
@@ -261,7 +261,7 @@ class Request(BaseHTTPRequestHandler):
         try:
             managed_policy = self.server.managed_policy
             if managed_policy is not None and not managed_policy.matches():
-                raise Denied("forced registry policy is unavailable or changed; restart with the current policy")
+                raise Denied("forced policy is unavailable or changed; restart with the current policy")
             target, body, action = self.route()
         except (ValueError, RecursionError) as error:
             message = str(error) if isinstance(error, Denied) else "invalid request"
@@ -314,15 +314,19 @@ if __name__ == "__main__":
     parser.add_argument("listen")
     parser.add_argument("engine")
     parser.add_argument("image")
-    parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_HOSTS"))
+    parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_POLICY"))
+    parser.add_argument("--service-policy", action="store_true")
     parser.add_argument("--ownership-db", type=Path)
     parser.add_argument("--socket-gid", type=int)
     args = parser.parse_args()
     if not re.fullmatch(rf"[^@]+@{IMAGE_ID}", args.image):
         parser.error("image must be a reference pinned by SHA-256 digest")
-    managed_policy = ManagedPolicy(*args.managed_policy) if args.managed_policy else None
+    if args.service_policy and not args.managed_policy:
+        parser.error("--service-policy requires --managed-policy")
+    reader_args = ("--read-service",) if args.service_policy else ()
+    managed_policy = ManagedPolicy(*args.managed_policy, reader_args=reader_args) if args.managed_policy else None
     if managed_policy is not None and not managed_policy.matches():
-        sys.exit("Colima gateway: forced registry policy is unavailable or changed")
+        sys.exit("Colima gateway: forced policy is unavailable or changed")
     os.umask(0o177)
     with Gateway(args.listen, args.engine, args.image, local_image_id(args.engine, args.image),
                  managed_policy, args.ownership_db) as gateway:

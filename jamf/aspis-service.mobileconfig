@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>org.example.colima.aspis.service-policy.profile</string>
+    <key>PayloadUUID</key><string>57B5F180-3332-4344-A69B-60EC697DAA49</string>
+    <key>PayloadDisplayName</key><string>Aspis Service Policy</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadIdentifier</key><string>org.example.colima.aspis.service-policy.preferences</string>
+            <key>PayloadUUID</key><string>780BB559-BC88-4EF4-AB1C-9E42B8AB345B</string>
+            <key>PayloadDisplayName</key><string>Aspis Registry and Image Admission</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>org.example.colima.registry-policy</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>AspisServicePolicy</key>
+                                <dict>
+                                    <key>Version</key><integer>1</integer>
+                                    <key>RegistryHosts</key>
+                                    <array>
+                                        <string>registry-1.docker.io</string>
+                                        <string>auth.docker.io</string>
+                                        <string>production.cloudfront.docker.com</string>
+                                    </array>
+                                    <key>ApprovedImage</key>
+                                    <string>docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2</string>
+                                </dict>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>
