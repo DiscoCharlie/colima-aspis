@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -46,6 +47,29 @@ class ManagedPolicy:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0 and result.stdout == self.applied_hosts
+
+
+class ManagedContainers:
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(str(path) if path else ":memory:", check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS containers (id TEXT NOT NULL PRIMARY KEY)")
+
+    def contains(self, container_id):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM containers WHERE id = ?", (container_id,)).fetchone() is not None
+
+    def ids(self):
+        with self.lock:
+            return [row[0] for row in self.db.execute("SELECT id FROM containers ORDER BY id")]
+
+    def add(self, container_id):
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO containers VALUES (?)", (container_id,))
+
+    def discard(self, container_id):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM containers WHERE id = ?", (container_id,))
 
 
 def neutral(value):
@@ -132,13 +156,12 @@ def local_image_id(upstream, reference):
 class Gateway(ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, upstream, image, image_id, managed_policy=None):
+    def __init__(self, path, upstream, image, image_id, managed_policy=None, ownership_path=None):
         self.upstream = upstream
         self.image = image
         self.image_id = image_id
         self.managed_policy = managed_policy
-        self.containers = set()
-        self.lock = threading.Lock()
+        self.containers = ManagedContainers(ownership_path)
         super().__init__(path, Request)
 
 
@@ -192,9 +215,8 @@ class Request(BaseHTTPRequestHandler):
             if not match:
                 raise Denied("operation is outside the managed endpoint")
             container_id, operation = match.groups()
-            with self.server.lock:
-                if container_id not in self.server.containers:
-                    raise Denied("use a full ID created by this endpoint")
+            if not self.server.containers.contains(container_id):
+                raise Denied("use a full ID created by this endpoint")
             query = self.container_query(method, operation, query)
             if method == "DELETE":
                 action = "remove"
@@ -247,8 +269,7 @@ class Request(BaseHTTPRequestHandler):
             return
 
         if action == "list":
-            with self.server.lock:
-                ids = sorted(self.server.containers)
+            ids = self.server.containers.ids()
             if not ids:
                 self.reply(200, [])
                 return
@@ -265,13 +286,11 @@ class Request(BaseHTTPRequestHandler):
                 container_id = result.get("Id", "")
                 if not re.fullmatch(CONTAINER_ID, container_id):
                     raise ValueError("invalid container ID from Docker")
-                with self.server.lock:
-                    self.server.containers.add(container_id)
+                self.server.containers.add(container_id)
                 self.reply(201, result)
                 return
             if action == "remove" and response.status == 204:
-                with self.server.lock:
-                    self.server.containers.discard(target.split("?", 1)[0].rsplit("/", 1)[1])
+                self.server.containers.discard(target.split("?", 1)[0].rsplit("/", 1)[1])
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() in RESPONSE_HEADERS:
@@ -281,7 +300,7 @@ class Request(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 while chunk := response.read1(65536):
                     self.wfile.write(chunk)
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, ValueError, http.client.HTTPException, sqlite3.Error):
             if not sent:
                 self.reply(502, {"message": "Colima gateway: Docker Engine connection failed"})
         finally:
@@ -296,6 +315,8 @@ if __name__ == "__main__":
     parser.add_argument("engine")
     parser.add_argument("image")
     parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_HOSTS"))
+    parser.add_argument("--ownership-db", type=Path)
+    parser.add_argument("--socket-gid", type=int)
     args = parser.parse_args()
     if not re.fullmatch(rf"[^@]+@{IMAGE_ID}", args.image):
         parser.error("image must be a reference pinned by SHA-256 digest")
@@ -303,5 +324,9 @@ if __name__ == "__main__":
     if managed_policy is not None and not managed_policy.matches():
         sys.exit("Colima gateway: forced registry policy is unavailable or changed")
     os.umask(0o177)
-    with Gateway(args.listen, args.engine, args.image, local_image_id(args.engine, args.image), managed_policy) as gateway:
+    with Gateway(args.listen, args.engine, args.image, local_image_id(args.engine, args.image),
+                 managed_policy, args.ownership_db) as gateway:
+        if args.socket_gid is not None:
+            os.chown(args.listen, -1, args.socket_gid)
+            os.chmod(args.listen, 0o660)
         gateway.serve_forever()

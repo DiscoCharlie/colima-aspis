@@ -24,7 +24,7 @@ For central management, `colima-registry.mobileconfig` is a device-scoped exampl
 
 See the [Jamf Pro pilot](jamf/README.md) for profile delivery, a policy-reader package and an inventory Extension Attribute. In managed gateway mode, every new Docker request requires the current forced allowlist to match the one applied at startup. Restart the managed VM to apply a policy change.
 
-The registry lab covers the managed guest and its default builder. Pushes, remote builders, imported or pre-existing images, and live MDM installation are outside the checks. The guest firewall and host-side wrapper depend on a trusted operator. Fleet deployment needs an administrator-owned service controlling the VM and Docker endpoint, with egress policy outside the guest if guest administrators are in scope. A host-wide registry policy needs to cover other Docker engines and unmanaged Colima instances too.
+The registry lab covers the managed guest and its default builder. Pushes, remote builders, imported or pre-existing images, and live MDM installation are outside the checks. Fleet rollout needs a pilot that verifies the administrator-owned service, developer socket permissions and effective profile. Host-wide controls must also cover other engines and unmanaged Colima instances, with egress policy outside the guest if guest administrators are in scope.
 
 ## Restricted Docker endpoint lab
 
@@ -32,7 +32,7 @@ Run `sh verify.sh --gateway`. The wrapper seeds one approved image by digest, th
 
 Add `--registry-policy` after `--gateway` to test both layers in the same VM. The registry policy is applied before the approved image is seeded. The restricted endpoint still accepts only the seeded digest. `--gateway --managed-registry-policy` uses the forced preferences instead and requires a policy that permits the lab image and its supporting endpoints.
 
-The lab uses one VM and one trust group. The stock socket remains available to the trusted lab operator. A production service must own the VM and raw sockets separately from its clients. Gateway ownership is held in memory and resets on restart. Builds, interactive sessions, Compose and image transfers are outside this endpoint's command set.
+The lab uses one VM and one trust group. The stock socket remains available to the trusted lab operator. The [Jamf-managed service](jamf/README.md) runs Colima under a separate account, gives developers a group-restricted gateway socket and keeps gateway ownership in a private database. On policy withdrawal or change, it closes the endpoint, stops the VM and preserves its data. Builds, interactive sessions, Compose and image transfers are outside this endpoint's command set.
 
 ## Mac host access
 

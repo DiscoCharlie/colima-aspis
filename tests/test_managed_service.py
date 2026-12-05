@@ -1,0 +1,83 @@
+import importlib.util
+import socket
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+
+source = Path(__file__).resolve().parents[1] / "service/aspis-service.py"
+spec = importlib.util.spec_from_file_location("aspis_service", source)
+service = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(service)
+
+
+class ManagedServiceTest(unittest.TestCase):
+    def setUp(self):
+        work = self.enterContext(tempfile.TemporaryDirectory(prefix="aspis-test-", dir="/tmp"))
+        self.state = Path(work)
+        self.front = self.state / "front.sock"
+        (self.state / "service").mkdir()
+        (self.state / "service/approved-image").write_text("docker.io/library/alpine@sha256:" + "a" * 64)
+        self.profile = self.state / "aspis"
+        self.profile.mkdir()
+        (self.profile / "colima.yaml").write_text("runtime: docker\n")
+        self.env = {"COLIMA_HOME": work}
+
+        self.enterContext(patch.multiple(service, INSTALL=self.state, STATE=self.state, SOCKET=self.front))
+        self.enterContext(patch.object(service, "STOP", Mock(**{"is_set.return_value": False, "wait.return_value": False})))
+        self.prepare = self.enterContext(patch.object(service, "prepare"))
+        self.policy = self.enterContext(patch.object(service, "read_policy"))
+        self.stop = self.enterContext(patch.object(service.subprocess, "run", return_value=SimpleNamespace(returncode=0)))
+
+    def assert_vm_stopped_with_data(self):
+        self.stop.assert_called_once()
+        self.assertEqual(self.stop.call_args.args[0][1:], ["stop", "aspis"])
+        self.assertTrue((self.profile / "colima.yaml").exists())
+
+    def test_missing_policy_removes_stale_endpoint_without_preparing_vm(self):
+        with socket.socket(socket.AF_UNIX) as stale_socket:
+            stale_socket.bind(str(self.front))
+        self.policy.return_value = b""
+        with self.assertRaisesRegex(ValueError, "policy is unavailable"):
+            service.serve(self.env, 20)
+        self.prepare.assert_not_called()
+        self.assertFalse(self.front.exists())
+        self.assert_vm_stopped_with_data()
+
+    def test_changed_policy_withdraws_endpoint_before_terminating_gateway(self):
+        policy = b"registry-1.docker.io\n"
+        self.policy.side_effect = [policy, policy, b"registry.example.org\n"]
+        events = []
+        with socket.socket(socket.AF_UNIX) as live_socket:
+            gateway = MagicMock()
+            gateway.poll.return_value = None
+            gateway.__enter__.return_value = gateway
+
+            def start(*args, **kwargs):
+                live_socket.bind(str(self.front))
+                return gateway
+
+            def terminate(_):
+                self.assertFalse(self.front.exists())
+                events.append("gateway terminated")
+
+            def stop(*args, **kwargs):
+                self.assertEqual(events, ["gateway terminated"])
+                return SimpleNamespace(returncode=0)
+
+            self.stop.side_effect = stop
+            gateway.send_signal.side_effect = terminate
+            with patch.object(service.subprocess, "Popen", side_effect=start):
+                with self.assertRaisesRegex(ValueError, "changed or was withdrawn"):
+                    service.serve(self.env, 20)
+        self.assert_vm_stopped_with_data()
+
+    def test_unexpected_frontend_file_is_preserved(self):
+        self.front.write_text("unexpected\n")
+        with self.assertRaisesRegex(ValueError, "unexpected endpoint file"):
+            service.serve(self.env, 20)
+        self.prepare.assert_not_called()
+        self.stop.assert_not_called()
+        self.assertEqual(self.front.read_text(), "unexpected\n")

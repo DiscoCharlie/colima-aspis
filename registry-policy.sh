@@ -2,7 +2,9 @@
 # Install inside the disposable Colima guest, as root.
 set -eu
 
-DEBIAN_FRONTEND=noninteractive apt-get -qy install squid nftables
+if ! command -v squid > /dev/null || ! command -v nft > /dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -qy install squid nftables
+fi
 
 # Squid sends DNS directly to the guest's IPv4 resolver. Ubuntu may expose
 # only the local stub in /etc/resolv.conf.
@@ -23,12 +25,12 @@ http_access deny all
 cache deny all
 CONF
 squid -k parse
-systemctl restart squid
 
 mkdir -p /etc/systemd/system/docker.service.d
 cat > /etc/systemd/system/docker.service.d/registry-proxy.conf <<'CONF'
 [Unit]
-Requires=colima-registry-egress.service squid.service
+Requires=colima-registry-egress.service
+Wants=squid.service
 After=colima-registry-egress.service squid.service
 
 [Service]
@@ -75,4 +77,21 @@ ExecStart=/usr/sbin/nft -f /etc/colima-registry-egress.nft
 CONF
 
 systemctl daemon-reload
-systemctl restart docker
+systemctl restart squid
+if systemctl is-active --quiet colima-registry-egress; then
+    # Replace the live table atomically before the managed endpoint is exposed.
+    { printf '%s\n' 'delete table inet colima_registry_lab'; cat /etc/colima-registry-egress.nft; } | nft -f -
+else
+    systemctl start colima-registry-egress
+fi
+
+# A missing proxy fails closed under the egress rules. Keep Docker running
+# across Squid refreshes if its daemon proxy configuration is already active.
+proxy=http://127.0.0.1:3128
+if [ "$(docker info --format '{{.HTTPProxy}} {{.HTTPSProxy}}')" != "$proxy $proxy" ]; then
+    if ! systemctl restart docker; then
+        journalctl -b -u docker -u colima-registry-egress -u squid --no-pager -n 35 >&2
+        exit 1
+    fi
+fi
+[ "$(docker info --format '{{.HTTPProxy}} {{.HTTPSProxy}}')" = "$proxy $proxy" ]
