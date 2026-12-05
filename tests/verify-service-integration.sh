@@ -73,6 +73,22 @@ managed() { docker --host "unix://$lab/front.sock" "$@"; }
 prepare prepare-first
 printf '%s\n' 'Private Colima VM prepared with Sysbox and registry rules.'
 start_gateway
+set --
+for count in 1 2 3 4 5 6; do
+    detached=$(managed run -d --pull=never "$image" sleep 60)
+    set -- "$@" "$detached"
+done
+managed rm -f "$@" > /dev/null
+printf '%s\n' 'Detached Docker runs released their wait connections.'
+
+if managed create --privileged --env 'ASPIS_TEST_SECRET=aspis-audit-fixture' "$image" true > "$lab/privileged-denied.log" 2>&1; then
+    exit 1
+fi
+grep -Fq 'HostConfig.Privileged is disabled' "$lab/privileged-denied.log"
+grep -Fq '"reason": "privileged"' "$lab/gateway.log"
+if grep -Fq 'aspis-audit-fixture' "$lab/gateway.log"; then exit 1; fi
+cp "$lab/gateway.log" "$lab/endpoint-audit.log"
+
 container=$(managed run -d --pull=never "$image" sh -ec 'cat /proc/self/uid_map; sleep 60')
 sleep 1
 managed stop --time=1 "$container" > /dev/null

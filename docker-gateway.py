@@ -2,15 +2,19 @@
 """Restricted Docker endpoint for one disposable Colima VM."""
 
 import argparse
+import ctypes
+import hashlib
 import http.client
 import json
 import os
 import re
+import select
 import socket
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, UnixStreamServer
@@ -22,16 +26,113 @@ CONTAINER_ID = r"[a-f0-9]{64}"
 TARGET = re.compile(r"(/v1\.[0-9]{1,3})?(/[a-zA-Z0-9/_.-]+)")
 CONTAINER = re.compile(rf"/containers/({CONTAINER_ID})(?:/(json|logs|start|wait|stop))?")
 RESPONSE_HEADERS = {"api-version", "content-type", "docker-experimental", "ostype"}
+API_AREAS = {"build", "containers", "exec", "images", "networks", "plugins", "swarm", "volumes"}
 HOST_DEFAULTS = {
     "ConsoleSize": [0, 0],
     "LogConfig": {"Type": "", "Config": {}},
     "MemorySwappiness": -1,
     "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
 }
+HOST_DENIALS = {
+    "Binds": "mount", "Mounts": "mount", "VolumesFrom": "mount",
+    "Devices": "device", "DeviceRequests": "device", "DeviceCgroupRules": "device",
+    "PidMode": "namespace", "IpcMode": "namespace", "UTSMode": "namespace", "UsernsMode": "namespace",
+    "Privileged": "privileged", "CapAdd": "capability", "SecurityOpt": "security_option",
+    "PortBindings": "publish_port", "PublishAllPorts": "publish_port",
+}
 
 
 class Denied(ValueError):
-    pass
+    def __init__(self, message, reason="request_options"):
+        super().__init__(message)
+        self.reason = reason
+
+
+class DarwinPeers:
+    """Identify the connecting account and its current group membership."""
+
+    uuid = ctypes.c_ubyte * 16
+
+    def __init__(self, gid):
+        libc = ctypes.CDLL(None, use_errno=True)
+        uint_pointer = ctypes.POINTER(ctypes.c_uint32)
+        self.getpeereid = libc.getpeereid
+        self.getpeereid.argtypes = [ctypes.c_int, uint_pointer, uint_pointer]
+        self.getpeereid.restype = ctypes.c_int
+        self.user_uuid = libc.mbr_uid_to_uuid
+        self.user_uuid.argtypes = [ctypes.c_uint32, self.uuid]
+        self.user_uuid.restype = ctypes.c_int
+        self.is_member = libc.mbr_check_membership
+        self.is_member.argtypes = [self.uuid, self.uuid, ctypes.POINTER(ctypes.c_int)]
+        self.is_member.restype = ctypes.c_int
+        group_uuid = libc.mbr_gid_to_uuid
+        group_uuid.argtypes = [ctypes.c_uint32, self.uuid]
+        group_uuid.restype = ctypes.c_int
+        self.group = self.uuid()
+        if group_uuid(gid, self.group) != 0:
+            raise ValueError("could not resolve the socket group")
+
+    def uid(self, conn):
+        uid, gid = ctypes.c_uint32(), ctypes.c_uint32()
+        if self.getpeereid(conn.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            raise OSError("could not identify the socket peer")
+        return uid.value
+
+    def owner(self, uid):
+        user, member = self.uuid(), ctypes.c_int()
+        if self.user_uuid(uid, user) or self.is_member(user, self.group, ctypes.byref(member)) or not member.value:
+            return None
+        return bytes(user).hex()
+
+
+class ConnectionLimits:
+    def __init__(self, connections=32, per_user=8, waits=8, waits_per_user=4):
+        self.lock = threading.Lock()
+        self.connections = (connections, per_user, {})
+        self.waits = (waits, waits_per_user, {})
+
+    def acquire(self, uid, *, wait=False):
+        limit, per_user, counts = self.waits if wait else self.connections
+        with self.lock:
+            if sum(counts.values()) >= limit or counts.get(uid, 0) >= per_user:
+                return False
+            counts[uid] = counts.get(uid, 0) + 1
+            return True
+
+    def release(self, uid, *, wait=False):
+        counts = (self.waits if wait else self.connections)[2]
+        with self.lock:
+            counts[uid] -= 1
+            if counts[uid] == 0:
+                del counts[uid]
+
+
+class AuditLog:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.window = 0
+        self.count = 0
+        self.suppressed = 0
+
+    @staticmethod
+    def write(data):
+        try:
+            print(json.dumps({"time": int(time.time()), **data}), file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
+    def event(self, uid, status, reason):
+        window = int(time.monotonic()) // 10
+        with self.lock:
+            if window != self.window:
+                if self.suppressed:
+                    self.write({"event": "endpoint_audit_suppressed", "count": self.suppressed})
+                self.window, self.count, self.suppressed = window, 0, 0
+            if self.count >= 100:
+                self.suppressed += 1
+                return
+            self.count += 1
+            self.write({"event": "endpoint", "uid": uid, "status": status, "reason": reason})
 
 
 class ManagedPolicy:
@@ -54,22 +155,40 @@ class ManagedContainers:
         self.lock = threading.Lock()
         self.db = sqlite3.connect(str(path) if path else ":memory:", check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS containers (id TEXT NOT NULL PRIMARY KEY)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS scoped_containers (id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL)")
 
-    def contains(self, container_id):
+    def contains(self, container_id, owner):
         with self.lock:
-            return self.db.execute("SELECT 1 FROM containers WHERE id = ?", (container_id,)).fetchone() is not None
+            if owner is None:
+                return self.db.execute("SELECT 1 FROM containers WHERE id = ?", (container_id,)).fetchone() is not None
+            return self.db.execute("SELECT 1 FROM scoped_containers WHERE id = ? AND owner = ?",
+                                   (container_id, owner)).fetchone() is not None
 
-    def ids(self):
+    def ids(self, owner):
         with self.lock:
-            return [row[0] for row in self.db.execute("SELECT id FROM containers ORDER BY id")]
+            if owner is None:
+                rows = self.db.execute("SELECT id FROM containers ORDER BY id")
+            else:
+                rows = self.db.execute("SELECT id FROM scoped_containers WHERE owner = ? ORDER BY id", (owner,))
+            return [row[0] for row in rows]
 
-    def add(self, container_id):
+    def add(self, container_id, owner):
         with self.lock, self.db:
-            self.db.execute("INSERT INTO containers VALUES (?)", (container_id,))
+            if owner is None:
+                self.db.execute("INSERT INTO containers VALUES (?)", (container_id,))
+            else:
+                self.db.execute("INSERT INTO scoped_containers VALUES (?, ?)", (container_id, owner))
 
-    def discard(self, container_id):
+    def discard(self, container_id, owner):
         with self.lock, self.db:
-            self.db.execute("DELETE FROM containers WHERE id = ?", (container_id,))
+            if owner is None:
+                self.db.execute("DELETE FROM containers WHERE id = ?", (container_id,))
+            else:
+                self.db.execute("DELETE FROM scoped_containers WHERE id = ? AND owner = ?", (container_id, owner))
+
+    def close(self):
+        with self.lock:
+            self.db.close()
 
 
 def neutral(value):
@@ -87,18 +206,18 @@ def unique_pairs(pairs):
 def approved_create(body, image_ref, image_id):
     config = json.loads(body, object_pairs_hook=unique_pairs)
     if not isinstance(config, dict) or config.pop("Image", None) != image_ref:
-        raise Denied("use the approved image reference by digest")
+        raise Denied("use the approved image reference by digest", "image")
 
     host = config.pop("HostConfig", {})
     if not isinstance(host, dict):
         raise Denied("HostConfig must be an object")
     if host.pop("Runtime", "") not in ("", "sysbox-runc"):
-        raise Denied("runtime override is disabled")
+        raise Denied("runtime override is disabled", "runtime")
     if host.pop("NetworkMode", "") not in ("", "default", "none"):
-        raise Denied("network mode must be none")
+        raise Denied("network mode must be none", "network")
     for key, value in host.items():
         if not neutral(value) and (key not in HOST_DEFAULTS or value != HOST_DEFAULTS[key]):
-            raise Denied(f"HostConfig.{key} is disabled")
+            raise Denied(f"HostConfig.{key} is disabled", HOST_DENIALS.get(key, "host_option"))
 
     network = config.pop("NetworkingConfig", {})
     if not isinstance(network, dict) or network.keys() - {"EndpointsConfig"}:
@@ -155,14 +274,69 @@ def local_image_id(upstream, reference):
 
 class Gateway(ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
+    request_queue_size = 32
 
-    def __init__(self, path, upstream, image, image_id, managed_policy=None, ownership_path=None):
+    def __init__(self, path, upstream, image, image_id, managed_policy=None, ownership_path=None, socket_gid=None):
         self.upstream = upstream
         self.image = image
         self.image_id = image_id
         self.managed_policy = managed_policy
         self.containers = ManagedContainers(ownership_path)
+        self.peers = DarwinPeers(socket_gid) if socket_gid is not None else None
+        self.limits = ConnectionLimits()
+        self.audit = AuditLog()
         super().__init__(path, Request)
+
+    def reject_connection(self, request, uid, status, reason):
+        self.audit.event(uid, status, reason)
+        description = "Forbidden" if status == 403 else "Service Unavailable"
+        body = json.dumps({"message": f"Colima gateway: {description.lower()}"}).encode()
+        response = (f"HTTP/1.0 {status} {description}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+        try:
+            request.setblocking(False)
+            request.sendall(response)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request, client_address):
+        try:
+            uid = self.peers.uid(request) if self.peers is not None else os.geteuid()
+        except OSError:
+            self.reject_connection(request, None, 403, "peer_identity")
+            return
+        if not self.limits.acquire(uid):
+            self.reject_connection(request, uid, 503, "connection_limit")
+            return
+        try:
+            super().process_request(request, uid)
+        except Exception:
+            self.limits.release(uid)
+            raise
+
+    def process_request_thread(self, request, uid):
+        try:
+            try:
+                owner = self.peers.owner(uid) if self.peers is not None else None
+            except (OSError, ValueError):
+                self.reject_connection(request, uid, 403, "peer_identity")
+                return
+            if self.peers is not None and owner is None:
+                self.reject_connection(request, uid, 403, "peer_group")
+                return
+            super().process_request_thread(request, (uid, owner))
+        finally:
+            self.limits.release(uid)
+
+    def handle_error(self, request, client_address):
+        uid = client_address[0] if isinstance(client_address, tuple) and client_address else None
+        self.audit.event(uid, 500, "connection_error")
+
+    def server_close(self):
+        super().server_close()
+        self.containers.close()
 
 
 class Request(BaseHTTPRequestHandler):
@@ -209,17 +383,25 @@ class Request(BaseHTTPRequestHandler):
         elif method == "POST" and path == "/containers/create" and query.keys() <= {"name"}:
             if "name" in query and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}", query["name"]):
                 raise Denied("invalid container name")
+            owner = self.client_address[1]
+            if owner is not None and "name" in query:
+                prefix = hashlib.sha256(owner.encode()).hexdigest()[:24]
+                query["name"] = f"aspis-{prefix}-{query['name']}"
             action = "create"
         else:
             match = CONTAINER.fullmatch(path)
             if not match:
-                raise Denied("operation is outside the managed endpoint")
+                area = path.split("/", 2)[1]
+                reason = f"route_{area}" if area in API_AREAS else "route"
+                raise Denied("operation is outside the managed endpoint", reason)
             container_id, operation = match.groups()
-            if not self.server.containers.contains(container_id):
-                raise Denied("use a full ID created by this endpoint")
+            if not self.server.containers.contains(container_id, self.client_address[1]):
+                raise Denied("use a full ID created by your account through this endpoint", "ownership")
             query = self.container_query(method, operation, query)
             if method == "DELETE":
                 action = "remove"
+            elif operation == "wait":
+                action = "wait"
 
         if action == "create":
             if not length or self.headers.get_content_type() != "application/json":
@@ -257,24 +439,61 @@ class Request(BaseHTTPRequestHandler):
                     return {**query, "tail": tail}
         raise Denied("container operation or options are disabled")
 
+    def forward_body(self, response, waiting):
+        if not waiting or response.isclosed():
+            self.copy_body(response)
+            return
+
+        # Docker sends a wait before start and closes it after a detached run.
+        # Interrupt the upstream read when that client connection goes away.
+        done = threading.Event()
+        with socket.socket(fileno=os.dup(response.fileno())) as backend:
+            def watch_client():
+                try:
+                    while not done.is_set():
+                        if select.select([self.connection], [], [], 0.25)[0]:
+                            backend.shutdown(socket.SHUT_RDWR)
+                            return
+                except OSError:
+                    pass
+
+            watcher = threading.Thread(target=watch_client, daemon=True)
+            watcher.start()
+            try:
+                self.copy_body(response)
+            finally:
+                done.set()
+                watcher.join()
+
+    def copy_body(self, response):
+        while chunk := response.read1(65536):
+            self.wfile.write(chunk)
+
     def proxy(self):
+        uid, owner = self.client_address
         try:
+            target, body, action = self.route()
             managed_policy = self.server.managed_policy
             if managed_policy is not None and not managed_policy.matches():
-                raise Denied("forced policy is unavailable or changed; restart with the current policy")
-            target, body, action = self.route()
+                raise Denied("forced policy is unavailable or changed; restart with the current policy", "managed_policy")
         except (ValueError, RecursionError) as error:
             message = str(error) if isinstance(error, Denied) else "invalid request"
+            self.server.audit.event(uid, 403, error.reason if isinstance(error, Denied) else "malformed")
             self.reply(403, {"message": f"Colima gateway: {message}"})
             return
 
         if action == "list":
-            ids = self.server.containers.ids()
+            ids = self.server.containers.ids(owner)
             if not ids:
                 self.reply(200, [])
                 return
             target += ("&" if "?" in target else "?") + urlencode({"filters": json.dumps({"id": ids})})
 
+        waiting = action == "wait"
+        if waiting and not self.server.limits.acquire(uid, wait=True):
+            self.server.audit.event(uid, 503, "wait_limit")
+            self.reply(503, {"message": "Colima gateway: too many waiting requests"})
+            return
         upstream = DockerConnection(self.server.upstream)
         sent = False
         try:
@@ -286,11 +505,12 @@ class Request(BaseHTTPRequestHandler):
                 container_id = result.get("Id", "")
                 if not re.fullmatch(CONTAINER_ID, container_id):
                     raise ValueError("invalid container ID from Docker")
-                self.server.containers.add(container_id)
+                self.server.containers.add(container_id, owner)
+                self.server.audit.event(uid, 201, "container_created")
                 self.reply(201, result)
                 return
             if action == "remove" and response.status == 204:
-                self.server.containers.discard(target.split("?", 1)[0].rsplit("/", 1)[1])
+                self.server.containers.discard(target.split("?", 1)[0].rsplit("/", 1)[1], owner)
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() in RESPONSE_HEADERS:
@@ -298,13 +518,14 @@ class Request(BaseHTTPRequestHandler):
             self.end_headers()
             sent = True
             if self.command != "HEAD":
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
+                self.forward_body(response, waiting)
         except (OSError, ValueError, http.client.HTTPException, sqlite3.Error):
             if not sent:
                 self.reply(502, {"message": "Colima gateway: Docker Engine connection failed"})
         finally:
             upstream.close()
+            if waiting:
+                self.server.limits.release(uid, wait=True)
 
     do_GET = do_HEAD = do_POST = do_DELETE = proxy
 
@@ -323,13 +544,15 @@ if __name__ == "__main__":
         parser.error("image must be a reference pinned by SHA-256 digest")
     if args.service_policy and not args.managed_policy:
         parser.error("--service-policy requires --managed-policy")
+    if args.socket_gid is not None and not 0 <= args.socket_gid < 2**32:
+        parser.error("socket group ID is out of range")
     reader_args = ("--read-service",) if args.service_policy else ()
     managed_policy = ManagedPolicy(*args.managed_policy, reader_args=reader_args) if args.managed_policy else None
     if managed_policy is not None and not managed_policy.matches():
         sys.exit("Colima gateway: forced policy is unavailable or changed")
     os.umask(0o177)
     with Gateway(args.listen, args.engine, args.image, local_image_id(args.engine, args.image),
-                 managed_policy, args.ownership_db) as gateway:
+                 managed_policy, args.ownership_db, args.socket_gid) as gateway:
         if args.socket_gid is not None:
             os.chown(args.listen, -1, args.socket_gid)
             os.chmod(args.listen, 0o660)

@@ -68,7 +68,7 @@ case "$colima_version" in 'colima version v0.10.3'*) ;; *) printf '%s\n' "$colim
 [ "$lima_version" = 'limactl version 2.2.1' ]
 case "$docker_version" in 'Docker version 29.10.1,'*) ;; *) printf '%s\n' "$docker_version" >&2; exit 1 ;; esac
 [ "$python_version" = 'Python 3.13.18' ]
-isolated_tool "$app/bin/python3" -I -c 'import fcntl, grp, http.client, json, pathlib, pwd, socketserver, sqlite3, ssl, sys; assert pathlib.Path(sys.prefix).samefile(sys.argv[1])' "$app/python"
+isolated_tool "$app/bin/python3" -I -c 'import ctypes, fcntl, grp, http.client, json, pathlib, pwd, select, socketserver, sqlite3, ssl, sys; assert pathlib.Path(sys.prefix).samefile(sys.argv[1])' "$app/python"
 /usr/bin/codesign --verify "$app/bin/limactl"
 if ! /usr/bin/codesign -d --xml --entitlements "$stage/lima-entitlements.plist" "$app/bin/limactl"; then
     /usr/bin/codesign -d --entitlements "$stage/lima-entitlements.plist" "$app/bin/limactl"

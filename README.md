@@ -32,7 +32,7 @@ Run `sh verify.sh --gateway`. The wrapper seeds one approved image by digest, th
 
 Add `--registry-policy` after `--gateway` to test both layers in the same VM. The registry policy is applied before the approved image is seeded. The restricted endpoint still accepts only the seeded digest. `--gateway --managed-registry-policy` uses the forced preferences instead and requires a policy that permits the lab image and its supporting endpoints.
 
-The lab uses one VM and one trust group. The stock socket remains available to the trusted lab operator. The [Jamf-managed service](jamf/README.md) runs Colima under a separate account, gives developers a group-restricted gateway socket and keeps gateway ownership in a private database. On policy withdrawal or change, it closes the endpoint, stops the VM and preserves its data. Builds, interactive sessions, Compose and image transfers are outside this endpoint's command set.
+The lab uses one VM and keeps the stock socket available to the trusted lab operator. The [Jamf-managed service](jamf/README.md) runs Colima under a separate account and authenticates the restricted socket's callers using macOS peer credentials and group membership. Each account can list and control only the containers it created through the gateway. The VM and its kernel are shared. On policy withdrawal or change, the service closes the endpoint, stops the VM and preserves its data. Builds, interactive sessions, Compose and image transfers are outside this endpoint's command set.
 
 ## Mac host access
 
