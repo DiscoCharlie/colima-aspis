@@ -203,10 +203,11 @@ def unique_pairs(pairs):
     return result
 
 
-def approved_create(body, image_ref, image_id):
+def approved_create(body, images):
     config = json.loads(body, object_pairs_hook=unique_pairs)
-    if not isinstance(config, dict) or config.pop("Image", None) != image_ref:
-        raise Denied("use the approved image reference by digest", "image")
+    reference = config.pop("Image", None) if isinstance(config, dict) else None
+    if not isinstance(reference, str) or reference not in images:
+        raise Denied("use an approved image reference by digest", "image")
 
     host = config.pop("HostConfig", {})
     if not isinstance(host, dict):
@@ -233,6 +234,9 @@ def approved_create(body, image_ref, image_id):
     for key, value in config.items():
         if neutral(value):
             continue
+        if key in {"AttachStdout", "AttachStderr"} and value is True:
+            # Docker CLI create sends these defaults. The gateway has no attach route.
+            continue
         if (key in {"Cmd", "Entrypoint", "Env"} and isinstance(value, list)
                 and all(isinstance(item, str) for item in value)):
             output[key] = value
@@ -241,9 +245,9 @@ def approved_create(body, image_ref, image_id):
         else:
             raise Denied(f"container option {key} is disabled")
 
-    output["Image"] = image_id
+    output["Image"] = images[reference]
     output["HostConfig"] = {"Runtime": "sysbox-runc", "NetworkMode": "none", "LogConfig": {"Type": "local"}}
-    return json.dumps(output).encode()
+    return json.dumps(output).encode(), reference
 
 
 class DockerConnection(http.client.HTTPConnection):
@@ -276,16 +280,32 @@ class Gateway(ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, path, upstream, image, image_id, managed_policy=None, ownership_path=None, socket_gid=None):
+    def __init__(self, path, upstream, images, managed_policy=None,
+                 ownership_path=None, ownership_dir=None, socket_gid=None):
         self.upstream = upstream
-        self.image = image
-        self.image_id = image_id
+        self.images = images
         self.managed_policy = managed_policy
-        self.containers = ManagedContainers(ownership_path)
         self.peers = DarwinPeers(socket_gid) if socket_gid is not None else None
         self.limits = ConnectionLimits()
         self.audit = AuditLog()
-        super().__init__(path, Request)
+        self.stores = {}
+        try:
+            for reference in images:
+                database = ownership_path
+                if ownership_dir is not None:
+                    digest = hashlib.sha256(reference.encode()).hexdigest()
+                    database = ownership_dir / f"containers-{digest}.sqlite3"
+                self.stores[reference] = ManagedContainers(database)
+            super().__init__(path, Request)
+        except Exception:
+            self.close_stores()
+            raise
+
+    def store_for(self, container_id, owner):
+        for store in self.stores.values():
+            if store.contains(container_id, owner):
+                return store
+        return None
 
     def reject_connection(self, request, uid, status, reason):
         self.audit.event(uid, status, reason)
@@ -336,7 +356,12 @@ class Gateway(ThreadingMixIn, UnixStreamServer):
 
     def server_close(self):
         super().server_close()
-        self.containers.close()
+        self.close_stores()
+
+    def close_stores(self):
+        for store in self.stores.values():
+            store.close()
+        self.stores.clear()
 
 
 class Request(BaseHTTPRequestHandler):
@@ -376,6 +401,7 @@ class Request(BaseHTTPRequestHandler):
         version, path = match.groups()
         method = self.command
         action = ""
+        store = None
         if method in {"GET", "HEAD"} and path == "/_ping" and not query:
             pass
         elif method == "GET" and path == "/containers/json" and query.keys() <= {"all"} and query.get("all", "0") in {"0", "1"}:
@@ -395,7 +421,8 @@ class Request(BaseHTTPRequestHandler):
                 reason = f"route_{area}" if area in API_AREAS else "route"
                 raise Denied("operation is outside the managed endpoint", reason)
             container_id, operation = match.groups()
-            if not self.server.containers.contains(container_id, self.client_address[1]):
+            store = self.server.store_for(container_id, self.client_address[1])
+            if store is None:
                 raise Denied("use a full ID created by your account through this endpoint", "ownership")
             query = self.container_query(method, operation, query)
             if method == "DELETE":
@@ -409,13 +436,14 @@ class Request(BaseHTTPRequestHandler):
             raw_body = self.rfile.read(length)
             if len(raw_body) != length:
                 raise Denied("incomplete request body")
-            body = approved_create(raw_body, self.server.image, self.server.image_id)
+            body, reference = approved_create(raw_body, self.server.images)
+            store = self.server.stores[reference]
         elif length:
             raise Denied("this operation does not accept a body")
         else:
             body = None
         target = (version or "") + path + ("?" + urlencode(query) if query else "")
-        return target, body, action
+        return target, body, action, store
 
     @staticmethod
     def container_query(method, operation, query):
@@ -472,7 +500,7 @@ class Request(BaseHTTPRequestHandler):
     def proxy(self):
         uid, owner = self.client_address
         try:
-            target, body, action = self.route()
+            target, body, action, store = self.route()
             managed_policy = self.server.managed_policy
             if managed_policy is not None and not managed_policy.matches():
                 raise Denied("forced policy is unavailable or changed; restart with the current policy", "managed_policy")
@@ -483,7 +511,8 @@ class Request(BaseHTTPRequestHandler):
             return
 
         if action == "list":
-            ids = self.server.containers.ids(owner)
+            ids = sorted({container_id for database in self.server.stores.values()
+                          for container_id in database.ids(owner)})
             if not ids:
                 self.reply(200, [])
                 return
@@ -505,12 +534,12 @@ class Request(BaseHTTPRequestHandler):
                 container_id = result.get("Id", "")
                 if not re.fullmatch(CONTAINER_ID, container_id):
                     raise ValueError("invalid container ID from Docker")
-                self.server.containers.add(container_id, owner)
+                store.add(container_id, owner)
                 self.server.audit.event(uid, 201, "container_created")
                 self.reply(201, result)
                 return
             if action == "remove" and response.status == 204:
-                self.server.containers.discard(target.split("?", 1)[0].rsplit("/", 1)[1], owner)
+                store.discard(target.split("?", 1)[0].rsplit("/", 1)[1], owner)
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() in RESPONSE_HEADERS:
@@ -534,14 +563,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("listen")
     parser.add_argument("engine")
-    parser.add_argument("image")
+    parser.add_argument("images", nargs="+")
     parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_POLICY"))
     parser.add_argument("--service-policy", action="store_true")
-    parser.add_argument("--ownership-db", type=Path)
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--ownership-db", type=Path)
+    storage.add_argument("--ownership-dir", type=Path)
     parser.add_argument("--socket-gid", type=int)
     args = parser.parse_args()
-    if not re.fullmatch(rf"[^@]+@{IMAGE_ID}", args.image):
-        parser.error("image must be a reference pinned by SHA-256 digest")
+    if (len(args.images) > 16 or len(set(args.images)) != len(args.images)
+            or not all(re.fullmatch(rf"[^@]+@{IMAGE_ID}", image) for image in args.images)):
+        parser.error("provide 1–16 distinct image references pinned by SHA-256 digest")
+    if args.ownership_db is not None and len(args.images) != 1:
+        parser.error("use --ownership-dir to persist ownership for multiple images")
     if args.service_policy and not args.managed_policy:
         parser.error("--service-policy requires --managed-policy")
     if args.socket_gid is not None and not 0 <= args.socket_gid < 2**32:
@@ -551,8 +585,9 @@ if __name__ == "__main__":
     if managed_policy is not None and not managed_policy.matches():
         sys.exit("Colima gateway: forced policy is unavailable or changed")
     os.umask(0o177)
-    with Gateway(args.listen, args.engine, args.image, local_image_id(args.engine, args.image),
-                 managed_policy, args.ownership_db, args.socket_gid) as gateway:
+    images = {image: local_image_id(args.engine, image) for image in args.images}
+    with Gateway(args.listen, args.engine, images, managed_policy, args.ownership_db,
+                 args.ownership_dir, args.socket_gid) as gateway:
         if args.socket_gid is not None:
             os.chown(args.listen, -1, args.socket_gid)
             os.chmod(args.listen, 0o660)

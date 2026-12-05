@@ -27,15 +27,18 @@
                             <dict>
                                 <key>AspisServicePolicy</key>
                                 <dict>
-                                    <key>Version</key><integer>1</integer>
+                                    <key>Version</key><integer>2</integer>
                                     <key>RegistryHosts</key>
                                     <array>
                                         <string>registry-1.docker.io</string>
                                         <string>auth.docker.io</string>
                                         <string>production.cloudfront.docker.com</string>
                                     </array>
-                                    <key>ApprovedImage</key>
-                                    <string>docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2</string>
+                                    <key>ApprovedImages</key>
+                                    <array>
+                                        <string>docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2</string>
+                                        <string>docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f</string>
+                                    </array>
                                 </dict>
                             </dict>
                         </dict>

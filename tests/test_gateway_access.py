@@ -37,7 +37,7 @@ class Engine(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.creates.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         self.server.names.append(parse_qs(urlsplit(self.path).query)["name"][0])
         self.reply(201, {"Id": f"{len(self.server.names):064x}"})
 
@@ -91,13 +91,14 @@ class EndpointAccessTest(unittest.TestCase):
         engine_socket, front = work / "engine", work / "front"
         engine = self.running_server(UnixStreamServer(str(engine_socket), Engine))
         engine.names = []
+        engine.creates = []
         peer = Mock()
         peer.uid.return_value = 101
         peer.owner.side_effect = {101: "a" * 32, 102: "b" * 32, 103: None}.get
         with patch.object(gateway, "DarwinPeers", return_value=peer):
-            endpoint = self.running_server(gateway.Gateway(str(front), str(engine_socket), IMAGE,
-                                                           "sha256:" + "b" * 64, socket_gid=20))
-        endpoint.containers.add(LEGACY, None)
+            endpoint = self.running_server(gateway.Gateway(str(front), str(engine_socket),
+                                                           {IMAGE: "sha256:" + "b" * 64}, socket_gid=20))
+        endpoint.stores[IMAGE].add(LEGACY, None)
 
         def request(method, path, data=None):
             connection = gateway.DockerConnection(str(front))
@@ -113,9 +114,13 @@ class EndpointAccessTest(unittest.TestCase):
             status, first = request("POST", "/containers/create?name=dev", {"Image": IMAGE})
             self.assertEqual(status, 201)
             peer.uid.return_value = 102
-            status, second = request("POST", "/containers/create?name=dev", {"Image": IMAGE})
+            status, second = request("POST", "/containers/create?name=dev", {
+                "Image": IMAGE, "AttachStdout": True, "AttachStderr": True,
+            })
             self.assertEqual(status, 201)
             self.assertNotEqual(engine.names[0], engine.names[1])
+            self.assertNotIn("AttachStdout", engine.creates[1])
+            self.assertNotIn("AttachStderr", engine.creates[1])
             self.assertEqual(request("GET", "/containers/json?all=1"), (200, [second]))
             self.assertEqual(request("GET", f"/containers/{first['Id']}/json")[0], 403)
             self.assertEqual(request("DELETE", f"/containers/{LEGACY}")[0], 403)

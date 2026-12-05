@@ -2,9 +2,9 @@
 # Run only through the service supervisor with its private Colima environment.
 set -eu
 
-[ "$#" -eq 2 ]
+[ "$#" -ge 2 ]
 policy=$1
-image=$2
+shift
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 profile_dir="$COLIMA_HOME/aspis"
 profile_config="$profile_dir/colima.yaml"
@@ -52,4 +52,6 @@ guest sudo sh -s < "$source_dir/registry-policy.sh"
 for service in colima-registry-egress squid docker; do
     guest systemctl is-active --quiet "$service"
 done
-guest docker pull --quiet "$image"
+for image; do
+    guest docker pull --quiet "$image"
+done

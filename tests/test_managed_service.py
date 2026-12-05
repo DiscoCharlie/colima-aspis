@@ -22,6 +22,14 @@ def service_policy(digest="a", hosts=("registry-1.docker.io",)):
     }).encode()
 
 
+def image_list_policy(*digests):
+    return json.dumps({
+        "version": 2,
+        "approvedImages": ["docker.io/library/alpine@sha256:" + digest * 64 for digest in digests],
+        "registryHosts": ["registry-1.docker.io"],
+    }).encode()
+
+
 class ManagedServiceTest(unittest.TestCase):
     def setUp(self):
         work = self.enterContext(tempfile.TemporaryDirectory(prefix="aspis-test-", dir="/tmp"))
@@ -54,8 +62,8 @@ class ManagedServiceTest(unittest.TestCase):
         self.assert_vm_stopped_with_data()
 
     def test_image_rotation_withdraws_endpoint_before_terminating_gateway(self):
-        policy = service_policy()
-        self.policy.side_effect = [policy, policy, service_policy(digest="b")]
+        policy = image_list_policy("a", "b")
+        self.policy.side_effect = [policy, policy, image_list_policy("a")]
         events = []
         with socket.socket(socket.AF_UNIX) as live_socket:
             gateway = MagicMock()
@@ -66,7 +74,8 @@ class ManagedServiceTest(unittest.TestCase):
                 live_socket.bind(str(self.front))
                 command = args[0]
                 self.assertIn("--service-policy", command)
-                self.assertIn("docker.io/library/alpine@sha256:" + "a" * 64, command)
+                self.assertEqual(command[5:7], json.loads(policy)["approvedImages"])
+                self.assertIn("--ownership-dir", command)
                 return gateway
 
             def terminate(_):
@@ -85,6 +94,11 @@ class ManagedServiceTest(unittest.TestCase):
         self.assert_vm_stopped_with_data()
         self.assertEqual((self.state / "applied-registry-hosts").read_text(), "registry-1.docker.io\n")
         self.assertEqual((self.state / "applied-service-policy.json").read_bytes(), policy)
+
+    def test_legacy_policy_still_prepares_a_single_approval(self):
+        images, hosts = service.policy_inputs(service_policy())
+        self.assertEqual(images, ["docker.io/library/alpine@sha256:" + "a" * 64])
+        self.assertEqual(hosts, "registry-1.docker.io\n")
 
     def test_image_from_unlisted_registry_never_prepares_vm(self):
         self.policy.return_value = service_policy(hosts=("registry.example.org",))

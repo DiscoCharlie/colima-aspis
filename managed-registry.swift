@@ -43,32 +43,16 @@ func sampleSettings(_ sample: String, key: String) -> [String: Any] {
     }
 }
 
-func writeServicePolicy(_ value: Any?) {
-    guard let policy = value as? [String: Any],
-          Set(policy.keys) == ["Version", "RegistryHosts", "ApprovedImage"],
-          let version = policy["Version"] as? NSNumber,
-          CFGetTypeID(version) == CFNumberGetTypeID(),
-          ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)),
-          version == 1 else {
-        reject("AspisServicePolicy must contain Version 1, RegistryHosts, and ApprovedImage.")
-    }
-    guard let hosts = policy["RegistryHosts"] as? [String] else {
-        reject("RegistryHosts must be an array of strings.")
-    }
-    let allowedHosts = normalizedHosts(hosts, field: "RegistryHosts")
-
+func validateApprovedImage(_ image: String, allowedHosts: [String], field: String) {
     let repository = #"\A[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*\z"#
     let digest = #"\Asha256:[a-f0-9]{64}\z"#
-    guard let image = policy["ApprovedImage"] as? String else {
-        reject("ApprovedImage must be a digest-pinned image reference with a registry hostname.")
-    }
     let imageParts = image.components(separatedBy: "@")
     let nameParts = imageParts[0].split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
     guard imageParts.count == 2, nameParts.count == 2,
           isHostname(String(nameParts[0])), nameParts[1].utf8.count <= 255,
           nameParts[1].range(of: repository, options: .regularExpression) != nil,
           imageParts[1].range(of: digest, options: .regularExpression) != nil else {
-        reject("ApprovedImage must be a digest-pinned image reference with a registry hostname.")
+        reject("\(field) must be a digest-pinned image reference with a registry hostname.")
     }
 
     let registry = String(nameParts[0])
@@ -76,12 +60,47 @@ func writeServicePolicy(_ value: Any?) {
     guard allowedHosts.contains(catalogHost) else {
         reject("The approved image registry must be in RegistryHosts.")
     }
+}
+
+func writeServicePolicy(_ value: Any?) {
+    guard let policy = value as? [String: Any],
+          let version = policy["Version"] as? NSNumber,
+          CFGetTypeID(version) == CFNumberGetTypeID(),
+          ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)),
+          version == 1 || version == 2 else {
+        reject("AspisServicePolicy must specify integer Version 1 or 2.")
+    }
+    guard let hosts = policy["RegistryHosts"] as? [String] else {
+        reject("RegistryHosts must be an array of strings.")
+    }
+    let allowedHosts = normalizedHosts(hosts, field: "RegistryHosts")
+    var output: [String: Any] = ["version": version, "registryHosts": allowedHosts]
+
+    if version == 1 {
+        guard Set(policy.keys) == ["Version", "RegistryHosts", "ApprovedImage"] else {
+            reject("AspisServicePolicy Version 1 requires exactly Version, RegistryHosts, and ApprovedImage.")
+        }
+        guard let image = policy["ApprovedImage"] as? String else {
+            reject("ApprovedImage must be a digest-pinned image reference with a registry hostname.")
+        }
+        validateApprovedImage(image, allowedHosts: allowedHosts, field: "ApprovedImage")
+        output["approvedImage"] = image
+    } else {
+        guard Set(policy.keys) == ["Version", "RegistryHosts", "ApprovedImages"] else {
+            reject("AspisServicePolicy Version 2 requires exactly Version, RegistryHosts, and ApprovedImages.")
+        }
+        guard let images = policy["ApprovedImages"] as? [String], (1...16).contains(images.count),
+              Set(images).count == images.count else {
+            reject("ApprovedImages must be an array of 1 to 16 distinct image references.")
+        }
+        for (index, image) in images.enumerated() {
+            validateApprovedImage(image, allowedHosts: allowedHosts, field: "ApprovedImages[\(index)]")
+        }
+        output["approvedImages"] = images.sorted()
+    }
 
     do {
-        let json = try JSONSerialization.data(
-            withJSONObject: ["version": 1, "registryHosts": allowedHosts, "approvedImage": image],
-            options: [.sortedKeys, .withoutEscapingSlashes]
-        )
+        let json = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys, .withoutEscapingSlashes])
         FileHandle.standardOutput.write(json + Data([0x0A]))
     } catch {
         reject("Could not encode the managed service policy.")

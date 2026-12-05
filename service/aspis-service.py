@@ -88,20 +88,28 @@ def read_policy(env):
 
 def policy_inputs(snapshot):
     policy = json.loads(snapshot)
-    if not isinstance(policy, dict) or set(policy) != {"version", "registryHosts", "approvedImage"}:
+    if not isinstance(policy, dict) or type(policy.get("version")) is not int:
         raise ValueError("invalid service policy snapshot")
-    image = policy["approvedImage"]
+    if policy["version"] == 1 and set(policy) == {"version", "registryHosts", "approvedImage"}:
+        images = [policy["approvedImage"]]
+    elif policy["version"] == 2 and set(policy) == {"version", "registryHosts", "approvedImages"}:
+        images = policy["approvedImages"]
+    else:
+        raise ValueError("invalid service policy snapshot")
+
     hosts = policy["registryHosts"]
-    if (type(policy["version"]) is not int or policy["version"] != 1
-            or not isinstance(image, str) or not IMAGE_REF.fullmatch(image)
+    if (not isinstance(images, list) or not 1 <= len(images) <= 16
+            or not all(isinstance(image, str) and IMAGE_REF.fullmatch(image) for image in images)
+            or len(set(images)) != len(images)
             or not isinstance(hosts, list) or not hosts
             or not all(isinstance(host, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]+", host) for host in hosts)):
         raise ValueError("invalid service policy snapshot")
-    image_host = image.split("/", 1)[0]
-    catalog_host = "registry-1.docker.io" if image_host in {"docker.io", "index.docker.io"} else image_host
-    if catalog_host not in hosts:
-        raise ValueError("approved image registry is not in the forced allowlist")
-    return image, "\n".join(hosts) + "\n"
+    for image in images:
+        image_host = image.split("/", 1)[0]
+        catalog_host = "registry-1.docker.io" if image_host in {"docker.io", "index.docker.io"} else image_host
+        if catalog_host not in hosts:
+            raise ValueError("approved image registry is not in the forced allowlist")
+    return images, "\n".join(hosts) + "\n"
 
 
 def remove_listener():
@@ -137,10 +145,10 @@ def terminate(proc, process_group=False):
         proc.wait()
 
 
-def prepare(env, snapshot, image, expected):
+def prepare(env, snapshot, images, expected):
     # Colima and its downloads can take longer than the policy polling period.
     deadline = time.monotonic() + 600
-    with subprocess.Popen(["/bin/sh", INSTALL / "service/prepare-vm.sh", snapshot, image],
+    with subprocess.Popen(["/bin/sh", INSTALL / "service/prepare-vm.sh", snapshot, *images],
                           env=env, cwd=STATE, stdin=subprocess.DEVNULL, start_new_session=True) as setup:
         try:
             while setup.poll() is None:
@@ -161,18 +169,17 @@ def serve(env, gid):
         expected = read_policy(env)
         if not expected or STOP.is_set():
             raise ValueError("forced service policy is unavailable")
-        image, hosts = policy_inputs(expected)
+        images, hosts = policy_inputs(expected)
         snapshot = STATE / "applied-service-policy.json"
         registry_hosts = STATE / "applied-registry-hosts"
-        ownership = STATE / f"containers-{hashlib.sha256(image.encode()).hexdigest()}.sqlite3"
         snapshot.write_bytes(expected)
         registry_hosts.write_text(hosts)
-        prepare(env, registry_hosts, image, expected)
+        prepare(env, registry_hosts, images, expected)
         if STOP.is_set() or read_policy(env) != expected:
             raise ValueError("forced service policy changed during startup")
 
-        command = [TOOLS / "python3", "-I", INSTALL / "docker-gateway.py", SOCKET, raw, image,
-                   "--managed-policy", READER, snapshot, "--service-policy", "--ownership-db", ownership,
+        command = [TOOLS / "python3", "-I", INSTALL / "docker-gateway.py", SOCKET, raw, *images,
+                   "--managed-policy", READER, snapshot, "--service-policy", "--ownership-dir", STATE,
                    "--socket-gid", str(gid)]
         with subprocess.Popen(command, cwd=STATE, env=env, stdin=subprocess.DEVNULL) as gateway:
             announced = False
