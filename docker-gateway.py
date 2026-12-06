@@ -12,6 +12,7 @@ import select
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -26,6 +27,10 @@ IMAGE_ID = r"sha256:[a-f0-9]{64}"
 REPOSITORY = re.compile(
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
+)
+GITHUB_CONTENTS_URL = re.compile(
+    r"https://api\.github\.com/repos/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/contents/"
+    r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*(?:\?ref=[A-Za-z0-9._/-]+)?"
 )
 CONTAINER_ID = r"[a-f0-9]{64}"
 TARGET = re.compile(r"(/v1\.[0-9]{1,3})?(/[a-zA-Z0-9/_.-]+)")
@@ -52,6 +57,10 @@ class Denied(ValueError):
     def __init__(self, message, reason="request_options"):
         super().__init__(message)
         self.reason = reason
+
+
+class MissingImage(ValueError):
+    pass
 
 
 class DarwinPeers:
@@ -308,6 +317,8 @@ def local_image_id(upstream, reference):
     try:
         connection.request("GET", f"/images/{quote(reference, safe='')}/json")
         response = connection.getresponse()
+        if response.status == 404:
+            raise MissingImage("the pinned image is not present")
         image = json.load(response) if response.status == 200 else {}
         image_id = image.get("Id", "")
         config = image.get("Config")
@@ -377,35 +388,138 @@ class PromotionSignatures:
             raise Denied("image has no valid signature from the managed CI signer", "image_signature") from error
 
 
+def pinned_repository(reference):
+    repository, _, digest = reference.partition("@")
+    if len(repository) > 509 or not re.fullmatch(IMAGE_ID, digest) or not REPOSITORY.fullmatch(repository):
+        return None
+    hostname, path = repository.split("/", 1)
+    if len(hostname) > 253 or len(path) > 255:
+        return None
+    # Docker Hub inserts library/ into single-component names.
+    if hostname in {"docker.io", "index.docker.io"} and "/" not in path:
+        return None
+    return repository
+
+
+class GitHubApprovals:
+    max_bytes = 128 * 1024
+    freshness = 60
+
+    def __init__(self, url, token_path):
+        if len(url) > 2048 or not GITHUB_CONTENTS_URL.fullmatch(url):
+            raise ValueError("invalid GitHub Contents API URL")
+        parsed = urlsplit(url)
+        if any(segment in {".", ".."} for segment in parsed.path.split("/")):
+            raise ValueError("invalid GitHub Contents API path")
+        self.target = parsed.path + ("?" + parsed.query if parsed.query else "")
+        self.token_path = token_path
+        self.tls = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+        self.lock = threading.Lock()
+        self.references = frozenset()
+        self.etag = None
+        self.valid_until = 0
+        self.retry_after = 0
+
+    def token(self):
+        try:
+            descriptor = os.open(self.token_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor, "rb") as secret:
+            info = os.fstat(secret.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise ValueError("GitHub token must be a private service-owned file")
+            token = re.fullmatch(rb"([A-Za-z0-9_]{1,512})(?:\r?\n)?", secret.read(515))
+        if not token:
+            raise ValueError("invalid GitHub token file")
+        return token[1].decode("ascii")
+
+    def refresh(self):
+        headers = {"Accept": "application/vnd.github.raw+json", "User-Agent": "Aspis",
+                   "X-GitHub-Api-Version": "2022-11-28", "Cache-Control": "no-cache"}
+        token = self.token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if self.etag:
+            headers["If-None-Match"] = self.etag
+        connection = http.client.HTTPSConnection("api.github.com", timeout=8, context=self.tls)
+        try:
+            connection.request("GET", self.target, headers=headers)
+            with connection.getresponse() as response:
+                if response.status == 304 and self.etag:
+                    return
+                if response.status != 200:
+                    raise ValueError("GitHub rejected the approval-list request")
+                data = response.read(self.max_bytes + 1)
+                if len(data) > self.max_bytes:
+                    raise ValueError("GitHub approval list is too large")
+                references = {line for line in map(str.strip, data.decode("ascii").splitlines())
+                              if line and not line.startswith("#")}
+                if not all(pinned_repository(reference) for reference in references):
+                    raise ValueError("GitHub approval list includes an invalid image reference")
+                self.references = frozenset(references)
+                etag = response.getheader("ETag", "")
+                self.etag = etag if re.fullmatch(r'(?:W/)?"[!#-~]{1,256}"', etag) else None
+        finally:
+            connection.close()
+
+    def require(self, reference):
+        with self.lock:
+            now = time.monotonic()
+            if now >= self.valid_until:
+                if now < self.retry_after:
+                    raise Denied("GitHub image approvals are unavailable", "approvals_unavailable")
+                try:
+                    self.refresh()
+                except (OSError, ValueError, http.client.HTTPException) as error:
+                    self.retry_after = time.monotonic() + 5
+                    raise Denied("GitHub image approvals are unavailable", "approvals_unavailable") from error
+                self.valid_until = time.monotonic() + self.freshness
+            if reference not in self.references:
+                raise Denied("image digest is not in the GitHub approval list", "image_not_approved")
+
+
 class RepositoryImages:
-    def __init__(self, upstream, docker, prefixes, signatures=None):
+    def __init__(self, upstream, docker, prefixes, signatures=None, *, approvals=None, registry_hosts=()):
         self.upstream = upstream
         self.command = [docker, "--host", f"unix://{upstream}", "pull", "--quiet"]
         self.prefixes = prefixes
         self.signatures = signatures
+        self.approvals = approvals
+        self.registry_hosts = registry_hosts
         self.pulls = threading.BoundedSemaphore(2)
 
     def __contains__(self, reference):
-        repository, _, digest = reference.partition("@")
-        if not re.fullmatch(IMAGE_ID, digest) or not REPOSITORY.fullmatch(repository):
+        repository = pinned_repository(reference)
+        if repository is None:
             return False
-        hostname, path = repository.split("/", 1)
-        if len(hostname) > 253 or len(path) > 255:
-            return False
-        # Docker Hub inserts library/ into single-component names.
-        if hostname in {"docker.io", "index.docker.io"} and "/" not in path:
-            return False
+        if self.approvals is not None:
+            hostname = repository.split("/", 1)[0]
+            catalog_host = "registry-1.docker.io" if hostname in {"docker.io", "index.docker.io"} else hostname
+            return catalog_host in self.registry_hosts
         return any(repository == prefix or repository.startswith(prefix + "/") for prefix in self.prefixes)
 
     def resolve(self, reference):
         if not self.pulls.acquire(blocking=False):
             raise Denied("too many image checks in progress; try again", "image_check_limit")
         try:
+            if self.approvals is not None:
+                self.approvals.require(reference)
+                try:
+                    image_id = local_image_id(self.upstream, reference)
+                except MissingImage:
+                    pass
+                else:
+                    self.approvals.require(reference)
+                    return image_id
             if self.signatures is not None:
                 self.signatures.verify(reference)
             subprocess.run([*self.command, reference], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=120, check=True)
-            return local_image_id(self.upstream, reference)
+            image_id = local_image_id(self.upstream, reference)
+            if self.approvals is not None:
+                self.approvals.require(reference)
+            return image_id
         except Denied:
             raise
         except (OSError, subprocess.SubprocessError, ValueError, http.client.HTTPException) as error:
@@ -747,14 +861,6 @@ if __name__ == "__main__":
     storage.add_argument("--ownership-dir", type=Path)
     parser.add_argument("--socket-gid", type=int)
     args = parser.parse_args()
-    if args.repository_prefix:
-        if (args.images or not args.service_policy or args.ownership_dir is None or args.socket_gid is None
-                or args.docker_cli is None or not args.docker_cli.is_absolute()
-                or not 1 <= len(args.repository_prefix) <= 16
-                or not all(REPOSITORY.fullmatch(prefix) for prefix in args.repository_prefix)):
-            parser.error("repository prefixes require the managed service, ownership directory, socket group and Docker CLI")
-    elif not args.images or args.docker_cli is not None:
-        parser.error("provide approved digest pins or managed repository prefixes")
     if (len(args.images) > 16 or len(set(args.images)) != len(args.images)
             or not all(re.fullmatch(rf"[^@]+@{IMAGE_ID}", image) for image in args.images)):
         parser.error("provide 1–16 distinct image references pinned by SHA-256 digest")
@@ -768,7 +874,18 @@ if __name__ == "__main__":
     managed_policy = ManagedPolicy(*args.managed_policy, reader_args=reader_args) if args.managed_policy else None
     if managed_policy is not None and not managed_policy.matches():
         sys.exit("Colima gateway: forced policy is unavailable or changed")
-    signed_policy = args.service_policy and json.loads(managed_policy.applied)["version"] == 4
+    service_policy = json.loads(managed_policy.applied) if args.service_policy else {}
+    signed_policy = service_policy.get("version") == 4
+    github_policy = service_policy.get("version") == 5
+    if github_policy or args.repository_prefix:
+        if (args.images or not args.service_policy or args.ownership_dir is None or args.socket_gid is None
+                or args.docker_cli is None or not args.docker_cli.is_absolute()
+                or github_policy and args.repository_prefix
+                or len(args.repository_prefix) > 16
+                or not all(REPOSITORY.fullmatch(prefix) for prefix in args.repository_prefix)):
+            parser.error("dynamic approvals require the managed service, ownership directory, socket group and Docker CLI")
+    elif not args.images or args.docker_cli is not None:
+        parser.error("provide approved digest pins or a managed image policy")
     if signed_policy != bool(args.signature) or (signed_policy and not args.repository_prefix):
         parser.error("signed repository policy requires its managed CI signer and signature URL")
     signatures = None
@@ -779,8 +896,13 @@ if __name__ == "__main__":
         signatures = PromotionSignatures(proxy, args.signature[0], args.managed_policy[0], args.signature[1])
     os.umask(0o177)
     images = {image: local_image_id(args.engine, image) for image in args.images}
-    repositories = RepositoryImages(args.engine, args.docker_cli, args.repository_prefix,
-                                    signatures) if args.repository_prefix else None
+    approvals = None
+    if github_policy:
+        approvals = GitHubApprovals(service_policy["approvedImagesURL"], args.ownership_dir / "github-contents-token")
+    repositories = None
+    if github_policy or args.repository_prefix:
+        repositories = RepositoryImages(args.engine, args.docker_cli, args.repository_prefix, signatures,
+                                        approvals=approvals, registry_hosts=service_policy.get("registryHosts", []))
     with Gateway(args.listen, args.engine, images, managed_policy, args.ownership_db,
                  args.ownership_dir, args.socket_gid, repository_images=repositories) as gateway:
         if args.socket_gid is not None:

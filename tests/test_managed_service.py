@@ -141,6 +141,20 @@ class ManagedServiceTest(unittest.TestCase):
                 service.serve(self.env, 20)
         self.assert_vm_stopped_with_data()
 
+    def test_github_policy_opens_a_managed_gateway_without_preloading_images(self):
+        policy = json.dumps({"version": 5, "registryHosts": ["registry.example.org"],
+                             "approvedImagesURL": "https://api.github.com/repos/example/policy/contents/images.txt"}).encode()
+        self.policy.side_effect = [policy, policy, b""]
+        gateway = MagicMock()
+        gateway.__enter__.return_value = gateway
+        gateway.poll.return_value = None
+        with patch.object(service.subprocess, "Popen", return_value=gateway) as start:
+            with self.assertRaisesRegex(ValueError, "changed or was withdrawn"):
+                service.serve(self.env, 20)
+        self.assertEqual(self.prepare.call_args.args[2], [])
+        self.assertEqual(start.call_args.args[0][-2:], ["--docker-cli", service.TOOLS / "docker"])
+        self.assert_vm_stopped_with_data()
+
     def test_image_from_unlisted_registry_never_prepares_vm(self):
         self.policy.return_value = service_policy(hosts=("registry.example.org",))
         with self.assertRaisesRegex(ValueError, "approved image registry is not in the forced allowlist"):

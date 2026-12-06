@@ -99,6 +99,24 @@ func signatureBaseURL(_ value: String, allowedHosts: [String]) -> String? {
     return "https://" + parts.joined(separator: "/")
 }
 
+func isGitHubApprovalsURL(_ value: String) -> Bool {
+    let prefix = "https://api.github.com/repos/"
+    guard value.utf8.count <= 2048, value.hasPrefix(prefix) else { return false }
+
+    let location = value.dropFirst(prefix.count).components(separatedBy: "?")
+    guard location.count <= 2 else { return false }
+    let path = location[0].components(separatedBy: "/")
+    let owner = #"\A[A-Za-z0-9-]+\z"#
+    let segment = #"\A[A-Za-z0-9._-]+\z"#
+    guard path.count >= 4, path[0].range(of: owner, options: .regularExpression) != nil,
+          path[2] == "contents", ([path[1]] + path.dropFirst(3)).allSatisfy({
+              $0 != "." && $0 != ".." && $0.range(of: segment, options: .regularExpression) != nil
+          }) else { return false }
+
+    let query = #"\Aref=[A-Za-z0-9._/-]+\z"#
+    return location.count == 1 || location[1].range(of: query, options: .regularExpression) != nil
+}
+
 func readBounded(_ handle: FileHandle, through limit: Int) throws -> Data {
     var result = Data()
     while result.count < limit, let chunk = try handle.read(upToCount: limit - result.count), !chunk.isEmpty {
@@ -129,8 +147,8 @@ func writeServicePolicy(_ value: Any?) {
           let version = policy["Version"] as? NSNumber,
           CFGetTypeID(version) == CFNumberGetTypeID(),
           ["c", "s", "i", "l", "q", "C", "S", "I", "L", "Q"].contains(String(cString: version.objCType)),
-          version == 1 || version == 2 || version == 3 || version == 4 else {
-        reject("AspisServicePolicy must specify integer Version 1, 2, 3, or 4.")
+          version == 1 || version == 2 || version == 3 || version == 4 || version == 5 else {
+        reject("AspisServicePolicy must specify an integer Version from 1 through 5.")
     }
     guard let hosts = policy["RegistryHosts"] as? [String] else {
         reject("RegistryHosts must be an array of strings.")
@@ -159,7 +177,7 @@ func writeServicePolicy(_ value: Any?) {
             validateApprovedImage(image, allowedHosts: allowedHosts, field: "ApprovedImages[\(index)]")
         }
         output["approvedImages"] = images.sorted()
-    } else {
+    } else if version == 3 || version == 4 {
         var fields: Set<String> = ["Version", "RegistryHosts", "ApprovedRepositoryPrefixes"]
         if version == 4 { fields.formUnion(["TrustedSignerPublicKey", "SignatureBaseURL"]) }
         guard Set(policy.keys) == fields else {
@@ -188,6 +206,14 @@ func writeServicePolicy(_ value: Any?) {
             output["trustedSignerPublicKey"] = key.pemRepresentation
             output["signatureBaseURL"] = base
         }
+    } else {
+        guard Set(policy.keys) == ["Version", "RegistryHosts", "ApprovedImagesURL"] else {
+            reject("AspisServicePolicy Version 5 requires exactly Version, RegistryHosts, and ApprovedImagesURL.")
+        }
+        guard let url = policy["ApprovedImagesURL"] as? String, isGitHubApprovalsURL(url) else {
+            reject("ApprovedImagesURL must be a canonical HTTPS GitHub Contents API file URL.")
+        }
+        output["approvedImagesURL"] = url
     }
 
     do {

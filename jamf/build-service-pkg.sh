@@ -36,7 +36,7 @@ mkdir -p "$app/bin" "$app/service" "$app/network"
 /usr/bin/plutil -lint "$app/service/org.example.colima.aspis.plist"
 
 set -- --root "$app" --install-location '/Library/Application Support/Aspis' \
-    --identifier org.example.colima.aspis.service --version 0.7.0 --ownership recommended
+    --identifier org.example.colima.aspis.service --version 0.8.0 --ownership recommended
 if [ -n "$signing_identity" ]; then
     set -- "$@" --sign "$signing_identity"
 fi

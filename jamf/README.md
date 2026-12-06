@@ -1,10 +1,10 @@
 # Deploy Aspis with Jamf Pro
 
-Jamf Pro distributes the device policy and the policy reader. The service reads the forced registry and repository settings from a single `AspisServicePolicy` dictionary. It applies those settings before it opens the Docker endpoint and rechecks the effective policy on every request. If the policy changes or becomes unavailable, Aspis closes the endpoint and stops the VM. A valid update takes effect on the next service start.
+Jamf Pro distributes the device policy and the policy reader. The service reads the forced GitHub URL and registry hosts from a single `AspisServicePolicy` dictionary. It applies those settings before it opens the Docker endpoint and rechecks the effective policy on every request. If the policy changes or becomes unavailable, Aspis closes the endpoint and stops the VM. A valid update takes effect on the next service start.
 
 ## Deploy to a pilot group
 
-1. Edit the device-scoped [signed repository profile](aspis-signed-repository.mobileconfig) in `org.example.colima.registry-policy`. Version `4` accepts 1–16 distinct `ApprovedRepositoryPrefixes`, such as `registry.example.com/developer-approved`. A prefix covers the named repository and descendants separated by `/`. Replace the fixture values with your repository and signing configuration. Set `RegistryHosts` to the registry, authentication, blob redirect and signature service hosts. For Docker Hub, include `registry-1.docker.io`. Sign the profile before uploading it under **Computers → Configuration Profiles → Upload** and scope it to a pilot group. Install one service policy per device. [Jamf profile upload](https://learn.jamf.com/r/en-US/jamf-pro-documentation-current/Uploading_a_Configuration_Profile_macOS)
+1. Edit the device-scoped [GitHub approvals profile](aspis-github-approvals.mobileconfig) in `org.example.colima.registry-policy`. Set `ApprovedImagesURL` to a Contents API URL such as `https://api.github.com/repos/ORG/REPO/contents/approved-images.txt?ref=main`. Set `RegistryHosts` to the registry, authentication and blob redirect hosts. For Docker Hub, include `registry-1.docker.io`. Sign the profile before uploading it under **Computers → Configuration Profiles → Upload** and scope it to a pilot group. Install one service policy per device. [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content) · [Jamf profile upload](https://learn.jamf.com/r/en-US/jamf-pro-documentation-current/Uploading_a_Configuration_Profile_macOS)
 2. Build the Apple Silicon policy-reader installer on a Mac with Xcode Command Line Tools. For distribution, pass the organization's installer signing identity. The package installs the compiled reader under `/Library/Application Support/Aspis/bin` so pilot Macs can read the profile without a Swift compiler. Upload the package to Jamf and deploy it to the same group using a scoped computer policy. [Jamf package deployment](https://learn.jamf.com/r/en-US/jamf-pro-documentation-current/Package_Deployment)
 
    ```sh
@@ -29,26 +29,19 @@ Jamf Pro distributes the device policy and the policy reader. The service reads 
    ```
 
 3. Stage the signed profile and both packages on the same enrolled pilot group. Use [the activation script](activate-service.sh) as a Jamf Pro policy script after deployment. It checks the service identity, directory ownership, group, and forced policy before loading the system LaunchDaemon. The supervisor provisions the private VM and applies its registry policy before exposing `/private/var/db/aspis-gateway/docker.sock`.
-4. From a standard developer account, run `docker --host unix:///private/var/db/aspis-gateway/docker.sock ps`. Check raw socket denial, boot before login and restart with preserved data. Promote a second digest through CI and verify both releases with the same profile. Withdraw one digest at the registry and check that new creates and starts fail even if it is cached. Maintain rotation for `/private/var/log/aspis-service.log`.
+4. From a standard developer account, run `docker --host unix:///private/var/db/aspis-gateway/docker.sock ps`. Check raw socket denial, boot before login and restart with preserved data. Add and remove test references in GitHub with the same Jamf profile. After refresh, check that creates and starts using a removed digest fail even if the image is cached. Maintain rotation for `/private/var/log/aspis-service.log`.
 
 ## Publish and withdraw images
 
-Give the trusted CI promotion job write access to the approved repositories and signature store. Have it verify provenance and scan results before promotion. Put its P-256 public key in Jamf as a `PUBLIC KEY` PEM block under `TrustedSignerPublicKey`. Use the HTTPS directory of detached signatures as `SignatureBaseURL`. Give the Mac read-only access to signatures over publicly trusted TLS and put private registry pull credentials in `_aspis`'s protected Docker config at `/private/var/db/aspis/docker`.
+Maintain a [plain-text file](../approved-images.txt) with one fully qualified `registry/repository@sha256:…` per line. Blank lines and lines beginning with `#` are allowed. Use pull request review and limit write access to the branch that Jamf trusts. The protected branch controls image approval. Images can stay in their existing registries.
 
-CI signs the exact digest-pinned reference, including its repository. Publish the binary signature as `<sha256 of the reference without a newline>.sig` in the signature directory. The signer produces a DER ECDSA signature over the SHA-256 hash of the message shown below. For a PEM-backed CI test key, use OpenSSL.
+For a private GitHub repository, provision a GitHub token with read-only **Contents** access to that repository. Store it in `/private/var/db/aspis/github-contents-token`, owned by `_aspis` with mode `0600`. The Mac uses it to fetch the file directly from `api.github.com`. Public repositories can use anonymous reads, subject to GitHub's rate limits. Put any private registry pull credentials in `_aspis`'s protected Docker config at `/private/var/db/aspis/docker`. [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content)
 
-```sh
-reference='registry.example.com/developer-approved/app@sha256:<64-hex-digits>'
-artifact=$(printf '%s' "$reference" | shasum -a 256 | awk '{print $1}')
-printf 'aspis-image-signature-v1\n%s\n' "$reference" \
-    | openssl dgst -sha256 -sign "$CI_SIGNING_KEY_FILE" -out "$artifact.sig"
-```
+Developers use `docker run -d` or `docker create` with the full digest-pinned reference. Aspis can use a verified local copy, and pulls through the private VM when the image is missing. It checks the GitHub file before either creating or starting a managed container. The Mac revalidates the file after 60 seconds on the next request. An unavailable or invalid update blocks new creates and starts once the cached approvals expire.
 
-Keep the private key under CI control. For key rotation, publish signatures for the new key to a new directory, then update `TrustedSignerPublicKey` and `SignatureBaseURL` together in Jamf. Removing a signature blocks new creates and starts. A registry or signature service outage also blocks both operations.
+Remove an entry to withdraw approval. Running containers continue until stopped. For immediate fleet containment, withdraw the Jamf policy or stop the service.
 
-Developers use `docker run -d` or `docker create` with the full pinned reference. Aspis pulls it through the private VM on create and start. A registry outage blocks those operations, including when local layers are cached. To withdraw approval, make the digest itself unavailable to the service account, including through any registry mirror. Deleting a tag can leave its digest available. Running containers continue until stopped. For immediate fleet containment, withdraw the Jamf policy or stop the service.
-
-Versions `1`–`3` remain available for lab use and rollback. Signature enforcement requires version `4`. Plan to drain or recreate containers when switching between image-list and repository modes. The service preserves the earlier mode's data and ownership records for administrator recovery.
+Versions `1`–`4` remain available for lab use and rollback. Version `5` can reuse the ownership records from versions `3` and `4`. For containers created under versions `1` and `2`, plan to drain or recreate them when changing modes. [Version 4 signing guide](https://github.com/DiscoCharlie/colima-aspis/blob/56b87fb/jamf/README.md#publish-and-withdraw-images)
 
 ## Endpoint isolation and usage review
 
@@ -60,7 +53,7 @@ Aspis limits each container to one CPU, 1 GiB of RAM, no swap and 256 processes 
 
 Drain any shared-ownership containers before upgrading to the per-account service. Older records have no creator identity. Aspis keeps those records and their data for administrator recovery, and hides them from the per-account endpoint. If the pilot rolls back, shut down the service first and restore the prior signed package and matching policy through Jamf. Review group membership before reopening an earlier shared endpoint. Containers created under per-account ownership require administrator recovery after rolling back to a shared-ownership release.
 
-The Mac-side broker requires a public IPv4 route through the default gateway and blocks direct guest flows. The pilot must check that the corporate registry and signature service work through that boundary, including with the VPN active. LAN-only registries require a separate relay outside the protected LAN. Jamf Blueprints can complement the dedicated service with binary controls on supported supervised Macs. [Jamf Blueprints](https://learn.jamf.com/r/en-US/jamf-pro-blueprints-configuration-guide/Blueprints_Components)
+The Mac-side broker requires a public IPv4 route through the default gateway and blocks direct guest flows. Check that the registry works through that boundary and that the Mac can reach GitHub, including with the VPN active. LAN-only registries require a separate relay outside the protected LAN. Jamf Blueprints can complement the dedicated service with binary controls on supported supervised Macs. [Jamf Blueprints](https://learn.jamf.com/r/en-US/jamf-pro-blueprints-configuration-guide/Blueprints_Components)
 
 Scope rollout and rollback to the pilot group. Stop the job with `launchctl bootout system/org.example.colima.aspis` before replacing the service package or the toolchain. Preserve the private VM and ownership database during upgrades. Jamf profile updates can temporarily remove the old profile during replacement, so check the effective setting after delivery or removal. [Jamf profile edits and scoping](https://learn.jamf.com/r/en-US/jamf-pro-documentation-11.30.0/Editing_the_Settings_or_Scope_of_a_Configuration_Profile_macOS)
 

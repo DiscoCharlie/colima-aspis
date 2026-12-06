@@ -103,13 +103,18 @@ def policy_inputs(snapshot):
         references = policy["approvedRepositoryPrefixes"]
         if not all(isinstance(policy[key], str) and policy[key] for key in ("signatureBaseURL", "trustedSignerPublicKey")):
             raise ValueError("signed policy requires a CI signer and signature URL")
+    elif policy["version"] == 5 and set(policy) == {"version", "registryHosts", "approvedImagesURL"}:
+        if not isinstance(policy["approvedImagesURL"], str) or not policy["approvedImagesURL"]:
+            raise ValueError("GitHub policy requires an approval list URL")
+        references = []
     else:
         raise ValueError("invalid service policy snapshot")
 
     hosts = policy["registryHosts"]
     repository_mode = policy["version"] in {3, 4}
     pattern = REPOSITORY_PREFIX if repository_mode else IMAGE_REF
-    if (not isinstance(references, list) or not 1 <= len(references) <= 16
+    minimum = 0 if policy["version"] == 5 else 1
+    if (not isinstance(references, list) or not minimum <= len(references) <= 16
             or not all(isinstance(reference, str) and pattern.fullmatch(reference) for reference in references)
             or len(set(references)) != len(references)
             or not isinstance(hosts, list) or not hosts
@@ -188,6 +193,7 @@ def serve(env, gid, proxy=None):
         if not expected or STOP.is_set():
             raise ValueError("forced service policy is unavailable")
         images, prefixes, hosts = policy_inputs(expected)
+        policy = json.loads(expected)
         snapshot = STATE / "applied-service-policy.json"
         registry_hosts = STATE / "applied-registry-hosts"
         snapshot.write_bytes(expected)
@@ -205,11 +211,10 @@ def serve(env, gid, proxy=None):
         command = [TOOLS / "python3", "-I", INSTALL / "docker-gateway.py", SOCKET, raw, *images,
                    "--managed-policy", READER, snapshot, "--service-policy", "--ownership-dir", STATE,
                    "--socket-gid", str(gid)]
-        if prefixes:
+        if prefixes or policy["version"] == 5:
             command.extend(["--docker-cli", TOOLS / "docker"])
-            for prefix in prefixes:
-                command.extend(["--repository-prefix", prefix])
-        policy = json.loads(expected)
+        for prefix in prefixes:
+            command.extend(["--repository-prefix", prefix])
         if policy["version"] == 4:
             key = STATE / "trusted-signer.pem"
             key.write_text(policy["trustedSignerPublicKey"])

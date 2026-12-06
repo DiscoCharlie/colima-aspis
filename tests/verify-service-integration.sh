@@ -25,6 +25,7 @@ stop_gateway() {
 
 cleanup() {
     stop_gateway
+    rm -f "$lab/github-contents-token"
     colima stop aspis > "$lab/stop-final.log" 2>&1 || true
     for pid in "$proxy_pid" "$canary_pid" "$lan_canary_pid"; do
         if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
@@ -238,3 +239,21 @@ grep -Fq 'approved digest could not be pulled' "$lab/cached-start-denied.log"
 if managed create "$image" true > "$lab/cached-create-denied.log" 2>&1; then exit 1; fi
 grep -Fq 'approved digest could not be pulled' "$lab/cached-create-denied.log"
 printf '%s\n' 'Repository ownership survived restart. A cached image could not be created or started while registry access was down.'
+
+if [ "${ASPIS_TEST_GITHUB_APPROVALS:-}" = 1 ]; then
+    stop_gateway
+    if [ -n "${ASPIS_TEST_GITHUB_TOKEN_FILE:-}" ]; then
+        install -m 600 "$ASPIS_TEST_GITHUB_TOKEN_FILE" "$lab/github-contents-token"
+    fi
+    swift managed-registry.swift --validate-service-profile jamf/aspis-github-approvals.mobileconfig > "$lab/service-policy.json"
+    cp "$lab/service-policy.json" "$lab/current-policy.json"
+    start_gateway --docker-cli "$(command -v docker)"
+    managed inspect "$repository_container" > /dev/null
+    managed start "$repository_container" > /dev/null
+    github_container=$(managed create "$second_image" true)
+    managed start "$github_container" > /dev/null
+    unapproved="${image%%@*}@sha256:$(printf '%064d' 0)"
+    if managed create "$unapproved" true > "$lab/github-denied.log" 2>&1; then exit 1; fi
+    grep -Fq 'image digest is not in the GitHub approval list' "$lab/github-denied.log"
+    printf '%s\n' 'GitHub approved two cached releases during the registry outage and rejected an unlisted digest.'
+fi
