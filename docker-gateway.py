@@ -11,6 +11,7 @@ import re
 import select
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
@@ -18,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, UnixStreamServer
-from urllib.parse import parse_qsl, quote, urlencode
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 
 IMAGE_ID = r"sha256:[a-f0-9]{64}"
@@ -334,11 +335,54 @@ def apply_resource_limits(upstream, container_id):
     raise Denied("could not enforce container resource limits", "resource_limits")
 
 
+class PromotionSignatures:
+    def __init__(self, proxy, base_url, reader, key):
+        base = urlsplit(base_url)
+        if (base.scheme != "https" or not base.hostname or base.netloc != base.hostname
+                or base.fragment or base.query or not re.fullmatch(r"(/[A-Za-z0-9._-]+)*", base.path)
+                or any(part in {".", ".."} for part in base.path.split("/"))):
+            raise ValueError("invalid signature base URL")
+        self.proxy = proxy
+        self.host = base.hostname
+        self.path = base.path
+        self.tls = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+        self.command = [reader, "--verify-image-signature", key]
+
+    def download(self, reference):
+        artifact = hashlib.sha256(reference.encode()).hexdigest() + ".sig"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(self.proxy)
+            target = f"{self.host}:443"
+            sock.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+            with http.client.HTTPResponse(sock, method="CONNECT") as tunnel:
+                tunnel.begin()
+                if tunnel.status != 200:
+                    raise OSError("signature host unavailable")
+            with self.tls.wrap_socket(sock, server_hostname=self.host) as tls:
+                client = http.client.HTTPSConnection(self.host, timeout=10)
+                client.sock = tls
+                client.request("GET", f"{self.path}/{artifact}", headers={"Accept": "application/octet-stream"})
+                with client.getresponse() as response:
+                    if response.status != 200:
+                        raise OSError("image signature unavailable")
+                    return response.read(73)
+
+    def verify(self, reference):
+        try:
+            signature = self.download(reference)
+            subprocess.run([*self.command, reference], input=signature, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=True)
+        except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as error:
+            raise Denied("image has no valid signature from the managed CI signer", "image_signature") from error
+
+
 class RepositoryImages:
-    def __init__(self, upstream, docker, prefixes):
+    def __init__(self, upstream, docker, prefixes, signatures=None):
         self.upstream = upstream
         self.command = [docker, "--host", f"unix://{upstream}", "pull", "--quiet"]
         self.prefixes = prefixes
+        self.signatures = signatures
         self.pulls = threading.BoundedSemaphore(2)
 
     def __contains__(self, reference):
@@ -357,9 +401,13 @@ class RepositoryImages:
         if not self.pulls.acquire(blocking=False):
             raise Denied("too many image checks in progress; try again", "image_check_limit")
         try:
+            if self.signatures is not None:
+                self.signatures.verify(reference)
             subprocess.run([*self.command, reference], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=120, check=True)
             return local_image_id(self.upstream, reference)
+        except Denied:
+            raise
         except (OSError, subprocess.SubprocessError, ValueError, http.client.HTTPException) as error:
             raise Denied("approved digest could not be pulled and verified by Docker", "image_unavailable") from error
         finally:
@@ -691,6 +739,7 @@ if __name__ == "__main__":
     parser.add_argument("images", nargs="*")
     parser.add_argument("--repository-prefix", action="append", default=[])
     parser.add_argument("--docker-cli", type=Path)
+    parser.add_argument("--signature", nargs=2, metavar=("BASE_URL", "PUBLIC_KEY"))
     parser.add_argument("--managed-policy", nargs=2, type=Path, metavar=("READER", "APPLIED_POLICY"))
     parser.add_argument("--service-policy", action="store_true")
     storage = parser.add_mutually_exclusive_group()
@@ -719,9 +768,19 @@ if __name__ == "__main__":
     managed_policy = ManagedPolicy(*args.managed_policy, reader_args=reader_args) if args.managed_policy else None
     if managed_policy is not None and not managed_policy.matches():
         sys.exit("Colima gateway: forced policy is unavailable or changed")
+    signed_policy = args.service_policy and json.loads(managed_policy.applied)["version"] == 4
+    if signed_policy != bool(args.signature) or (signed_policy and not args.repository_prefix):
+        parser.error("signed repository policy requires its managed CI signer and signature URL")
+    signatures = None
+    if signed_policy:
+        proxy = os.environ.get("ASPIS_PROXY_SOCKET")
+        if not proxy:
+            parser.error("signed repository policy requires the host egress proxy")
+        signatures = PromotionSignatures(proxy, args.signature[0], args.managed_policy[0], args.signature[1])
     os.umask(0o177)
     images = {image: local_image_id(args.engine, image) for image in args.images}
-    repositories = RepositoryImages(args.engine, args.docker_cli, args.repository_prefix) if args.repository_prefix else None
+    repositories = RepositoryImages(args.engine, args.docker_cli, args.repository_prefix,
+                                    signatures) if args.repository_prefix else None
     with Gateway(args.listen, args.engine, images, managed_policy, args.ownership_db,
                  args.ownership_dir, args.socket_gid, repository_images=repositories) as gateway:
         if args.socket_gid is not None:

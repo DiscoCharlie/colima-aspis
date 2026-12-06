@@ -10,6 +10,9 @@ export COLIMA_HOME="$lab/c" DOCKER_CONFIG="$lab/docker" TMPDIR="$lab/tmp"
 unset COLIMA_PROFILE LIMA_HOME DOCKER_CONTEXT DOCKER_HOST
 mkdir -m 700 "$COLIMA_HOME" "$DOCKER_CONFIG" "$TMPDIR"
 gateway_pid=
+proxy_pid=
+canary_pid=
+lan_canary_pid=
 
 stop_gateway() {
     if [ -n "$gateway_pid" ]; then
@@ -23,6 +26,9 @@ stop_gateway() {
 cleanup() {
     stop_gateway
     colima stop aspis > "$lab/stop-final.log" 2>&1 || true
+    for pid in "$proxy_pid" "$canary_pid" "$lan_canary_pid"; do
+        if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    done
     colima delete aspis --force --data > "$lab/cleanup.log" 2>&1
 }
 trap 'test_code=$?; cleanup || test_code=1; exit "$test_code"' EXIT
@@ -42,6 +48,14 @@ PY
 image=$(sed -n '1p' "$lab/images")
 second_image=$(sed -n '2p' "$lab/images")
 [ -n "$image" ] && [ -n "$second_image" ]
+unset ASPIS_PROXY_SOCKET
+if [ "${ASPIS_TEST_HOST_ISOLATION:-}" = 1 ]; then
+    export ASPIS_PROXY_SOCKET="$lab/egress.sock"
+    cat "$lab/policy" > "$lab/egress-hosts"
+    printf '%s\n' ports.ubuntu.com download.docker.com >> "$lab/egress-hosts"
+    python3 -I network/egress-proxy.py "$ASPIS_PROXY_SOCKET" "$lab/egress-hosts" > "$lab/proxy.log" 2>&1 &
+    proxy_pid=$!
+fi
 cp "$lab/service-policy.json" "$lab/current-policy.json"
 cat > "$lab/read-policy" <<'READER'
 #!/bin/sh
@@ -71,9 +85,52 @@ start_gateway() {
 }
 
 managed() { docker --host "unix://$lab/front.sock" "$@"; }
+guest() { colima ssh --profile aspis -- "$@"; }
+
+canary_port() {
+    for attempt in 1 2 3 4 5; do
+        port=$(awk '/^Serving HTTP/ && $5 == "port" && $6 ~ /^[0-9]+$/ {print $6; exit}' "$1")
+        if [ -n "$port" ]; then printf '%s\n' "$port"; return; fi
+        sleep 1
+    done
+    return 1
+}
+
+verify_host_isolation() {
+    lan_if=$(/sbin/route -n get -inet default | awk '$1 == "interface:" {print $2; exit}')
+    lan_ip=$(/usr/sbin/ipconfig getifaddr "$lan_if")
+    mkdir "$lab/canary"
+    printf '%s\n' 'aspis-test-canary' > "$lab/canary/probe"
+    python3 -u -m http.server --bind 127.0.0.1 --directory "$lab/canary" 0 > "$lab/mac-canary.log" 2>&1 &
+    canary_pid=$!
+    python3 -u -m http.server --bind "$lan_ip" --directory "$lab/canary" 0 > "$lab/lan-canary.log" 2>&1 &
+    lan_canary_pid=$!
+    loop_port=$(canary_port "$lab/mac-canary.log")
+    lan_port=$(canary_port "$lab/lan-canary.log")
+    [ "$(curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$loop_port/probe")" = 'aspis-test-canary' ]
+    [ "$(curl -fsS --noproxy '*' --max-time 5 "http://$lan_ip:$lan_port/probe")" = 'aspis-test-canary' ]
+
+    # The disposable guest's own rules must play no role in the Mac-side check.
+    guest sudo nft delete table inet colima_registry_lab
+    for url in "http://192.168.5.2:$loop_port/probe" "http://$lan_ip:$lan_port/probe"; do
+        if guest sudo curl -fsS --noproxy '*' --max-time 4 "$url" > "$lab/mac-denied.log" 2>&1; then exit 1; fi
+        grep -Eq 'curl: \((7|28)\)' "$lab/mac-denied.log"
+    done
+    [ "$(guest sudo curl -sS --noproxy '' --proxy http://192.168.5.2:3129 --max-time 12 \
+        -o /dev/null -w '%{http_code}' https://registry-1.docker.io/v2/)" = 401 ]
+    denied=$(guest sudo curl -fsS --noproxy '' --proxy http://192.168.5.2:3129 --max-time 8 \
+        -o /dev/null -w '%{http_connect}' "https://$lan_ip/" 2> "$lab/connect-denied.log" || true)
+    [ "$denied" = 403 ]
+    guest sudo nft -f /etc/colima-registry-egress.nft
+    printf '%s\n' 'The Mac blocked root in the guest from reaching localhost and the Mac LAN address with the guest firewall removed.'
+}
 
 prepare prepare-first
 printf '%s\n' 'Private Colima VM prepared with Sysbox and registry rules.'
+if [ -n "$proxy_pid" ]; then
+    cp "$lab/policy" "$lab/egress-hosts"
+    verify_host_isolation
+fi
 start_gateway "$image" "$second_image"
 
 if managed create --pids-limit=-1 "$image" true > "$lab/pid-override-denied.log" 2>&1; then exit 1; fi

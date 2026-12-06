@@ -24,6 +24,12 @@ http_access allow localhost CONNECT registry_tls approved
 http_access deny all
 cache deny all
 CONF
+if [ -n "${ASPIS_HOST_PROXY:-}" ]; then
+    cat >> /etc/squid/squid.conf <<'CONF'
+cache_peer 192.168.5.2 parent 3129 0 no-query default
+never_direct allow all
+CONF
+fi
 squid -k parse
 
 mkdir -p /etc/systemd/system/docker.service.d
@@ -45,6 +51,10 @@ proxy_uid=$(id -u proxy)
 resolver_uid=$(id -u dnsmasq 2>/dev/null || printf '%s\n' "$proxy_uid")
 host_gateway=$(ip -4 route show default | awk '$2 == "via" {print $3; exit}')
 [ -n "$host_gateway" ]
+proxy_to_host=
+if [ -n "${ASPIS_HOST_PROXY:-}" ]; then
+    proxy_to_host="ip daddr 192.168.5.2 meta skuid $proxy_uid tcp dport 3129 accept"
+fi
 cat > /etc/colima-registry-egress.nft <<RULES
 table inet colima_registry_lab {
     chain output {
@@ -53,6 +63,7 @@ table inet colima_registry_lab {
         ct state established,related ct direction reply accept
         meta skuid $resolver_uid meta l4proto { udp, tcp } ct original proto-dst 53 accept
         meta l4proto { udp, tcp } ct original ip daddr $resolver ct original proto-dst 53 accept
+        $proxy_to_host
         ip daddr $host_gateway counter reject
         meta skuid $proxy_uid tcp dport 443 accept
         limit rate 4/second log prefix "colima-registry deny "

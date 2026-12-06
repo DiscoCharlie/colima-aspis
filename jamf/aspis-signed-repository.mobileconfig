@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>org.example.colima.aspis.signed-repository-policy.profile</string>
+    <key>PayloadUUID</key><string>C34CB12D-313D-4DF8-AD17-CBCE86D6A90F</string>
+    <key>PayloadDisplayName</key><string>Aspis Signed Repository Policy Sample</string>
+    <key>PayloadDescription</key><string>Example only. Replace the registry and signature hosts, repository prefixes, and sample public key before deployment.</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadIdentifier</key><string>org.example.colima.aspis.signed-repository-policy.preferences</string>
+            <key>PayloadUUID</key><string>E5F97856-ECD4-4202-A9F6-E67537775984</string>
+            <key>PayloadDisplayName</key><string>Aspis Signed Image Admission</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>org.example.colima.registry-policy</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>AspisServicePolicy</key>
+                                <dict>
+                                    <key>Version</key><integer>4</integer>
+                                    <key>RegistryHosts</key>
+                                    <array>
+                                        <string>registry.example.com</string>
+                                        <string>signatures.example.com</string>
+                                    </array>
+                                    <key>ApprovedRepositoryPrefixes</key>
+                                    <array>
+                                        <string>registry.example.com/team</string>
+                                    </array>
+                                    <key>TrustedSignerPublicKey</key>
+                                    <string>-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXR+8leqPlR65H1/ftB83mmYwHhvL
+FiAgN4GKzISHFj+w8PM0uJLlGLnShgpvOwp2o5HfIqfmK1Ig5vsjTRlOhg==
+-----END PUBLIC KEY-----</string>
+                                    <key>SignatureBaseURL</key>
+                                    <string>https://signatures.example.com/aspis</string>
+                                </dict>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>

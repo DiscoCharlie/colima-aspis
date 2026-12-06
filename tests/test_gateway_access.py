@@ -96,6 +96,16 @@ class EndpointAccessTest(unittest.TestCase):
                            "registry.example.org/approved/image:latest"):
             self.assertNotIn(repository + digest, images)
 
+    def test_repository_rejects_invalid_signature_before_docker_pull(self):
+        verifier = Mock()
+        verifier.verify.side_effect = gateway.Denied("untrusted fixture", "image_signature")
+        images = gateway.RepositoryImages("/unused", "/unused", ["docker.io/library"], verifier)
+        with patch.object(gateway.subprocess, "run") as docker:
+            with self.assertRaisesRegex(gateway.Denied, "untrusted fixture"):
+                images.resolve(IMAGE)
+            docker.assert_not_called()
+        verifier.verify.assert_called_once_with(IMAGE)
+
     def test_engine_warning_prevents_start_when_resource_limit_was_discarded(self):
         request = Mock(spec=gateway.Request)
         request.client_address = (101, "a" * 32)

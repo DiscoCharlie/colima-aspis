@@ -119,6 +119,28 @@ class ManagedServiceTest(unittest.TestCase):
                                         "--repository-prefix", prefixes[0]])
         self.assert_vm_stopped_with_data()
 
+    def test_signer_snapshot_is_applied_before_the_gateway_starts(self):
+        signer = "fixture key from the native reader"
+        base_url = "https://registry.example.org/signatures"
+        policy = json.dumps({"version": 4, "registryHosts": ["registry.example.org"],
+                             "approvedRepositoryPrefixes": ["registry.example.org/approved"],
+                             "trustedSignerPublicKey": signer, "signatureBaseURL": base_url}).encode()
+        self.policy.side_effect = [policy, policy, b""]
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+
+        def start(command, **_):
+            key_path = self.state / "trusted-signer.pem"
+            self.assertEqual(command[-3:], ["--signature", base_url, key_path])
+            self.assertEqual(key_path.read_text(), signer)
+            return process
+
+        with patch.object(service.subprocess, "Popen", side_effect=start):
+            with self.assertRaisesRegex(ValueError, "changed or was withdrawn"):
+                service.serve(self.env, 20)
+        self.assert_vm_stopped_with_data()
+
     def test_image_from_unlisted_registry_never_prepares_vm(self):
         self.policy.return_value = service_policy(hosts=("registry.example.org",))
         with self.assertRaisesRegex(ValueError, "approved image registry is not in the forced allowlist"):

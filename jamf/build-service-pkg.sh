@@ -24,18 +24,19 @@ stage=$(mktemp -d /tmp/aspis-service-pkg.XXXXXX)
 trap 'rm -r "$stage"' EXIT
 umask 022
 app="$stage/root"
-mkdir -p "$app/bin" "$app/service"
+mkdir -p "$app/bin" "$app/service" "$app/network"
 /usr/bin/install -m 0644 "$source_dir/docker-gateway.py" "$source_dir/colima.yaml" \
     "$source_dir/registry-policy.sh" "$app/"
 /usr/bin/install -m 0644 "$source_dir/service/aspis-service.py" "$source_dir/service/prepare-vm.sh" \
     "$source_dir/jamf/org.example.colima.aspis.plist" "$app/service/"
+/usr/bin/install -m 0644 "$source_dir/network/egress-proxy.py" "$app/network/"
 
 /usr/bin/swiftc -O -target arm64-apple-macos13.0 "$source_dir/managed-registry.swift" \
     -o "$app/bin/aspis-managed-registry"
 /usr/bin/plutil -lint "$app/service/org.example.colima.aspis.plist"
 
 set -- --root "$app" --install-location '/Library/Application Support/Aspis' \
-    --identifier org.example.colima.aspis.service --version 0.6.0 --ownership recommended
+    --identifier org.example.colima.aspis.service --version 0.7.0 --ownership recommended
 if [ -n "$signing_identity" ]; then
     set -- "$@" --sign "$signing_identity"
 fi

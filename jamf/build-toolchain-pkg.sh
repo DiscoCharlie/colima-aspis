@@ -12,6 +12,7 @@ case "$#" in
     *) usage ;;
 esac
 output=$1
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 case "$output" in /*.pkg) ;; *.pkg) output="$PWD/$output" ;; *) usage ;; esac
 if [ -e "$output" ] || [ -L "$output" ]; then
     printf '%s\n' 'Choose a new output package path.' >&2
@@ -49,6 +50,8 @@ download 'https://github.com/astral-sh/python-build-standalone/releases/download
 /usr/bin/tar -xzf "$stage/python.tgz" --no-same-owner --no-same-permissions -C "$app"
 /usr/bin/install -m 0755 "$stage/colima-bin" "$app/bin/colima"
 /usr/bin/install -m 0755 "$stage/docker-cli/bin/docker" "$app/bin/docker"
+/bin/rm "$app/bin/limactl"
+/bin/sh "$source_dir/network/build-lima.sh" "$app/bin/limactl"
 /bin/mkdir -p "$app/share/doc/docker-cli"
 /usr/bin/install -m 0644 "$stage/docker-cli/doc/LICENSE" "$app/share/doc/docker-cli/LICENSE"
 /bin/ln -s ../python/bin/python3 "$app/bin/python3"
@@ -65,7 +68,7 @@ lima_version=$(isolated_tool "$app/bin/limactl" --version)
 docker_version=$(isolated_tool "$app/bin/docker" --version)
 python_version=$(isolated_tool "$app/bin/python3" -I --version)
 case "$colima_version" in 'colima version v0.10.3'*) ;; *) printf '%s\n' "$colima_version" >&2; exit 1 ;; esac
-[ "$lima_version" = 'limactl version 2.2.1' ]
+[ "$lima_version" = 'limactl version 2.2.1+aspis.1' ]
 case "$docker_version" in 'Docker version 29.10.1,'*) ;; *) printf '%s\n' "$docker_version" >&2; exit 1 ;; esac
 [ "$python_version" = 'Python 3.13.18' ]
 isolated_tool "$app/bin/python3" -I -c 'import ctypes, fcntl, grp, http.client, json, pathlib, pwd, select, socketserver, sqlite3, ssl, sys; assert pathlib.Path(sys.prefix).samefile(sys.argv[1])' "$app/python"
@@ -77,7 +80,7 @@ fi
 printf '%s\n' "$colima_version" "$lima_version" "$docker_version" "$python_version"
 
 set -- --root "$app" --install-location '/Library/Application Support/Aspis/toolchain' \
-    --identifier org.example.colima.aspis.toolchain --version 0.1.0 --ownership recommended
+    --identifier org.example.colima.aspis.toolchain --version 0.2.0 --ownership recommended
 if [ -n "$signing_identity" ]; then
     set -- "$@" --sign "$signing_identity"
 fi

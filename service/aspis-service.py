@@ -25,6 +25,7 @@ TOOLS = INSTALL / "toolchain/bin"
 COLIMA = TOOLS / "colima"
 READER = INSTALL / "bin/aspis-managed-registry"
 PROFILE = "aspis"
+BOOTSTRAP_HOSTS = "ports.ubuntu.com\ndownload.docker.com\n"
 STOP = threading.Event()
 IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}")
 REPOSITORY_PREFIX = re.compile(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+/[a-z0-9][a-z0-9._/-]*")
@@ -64,7 +65,7 @@ def environment():
 
     for path in (COLIMA, TOOLS / "limactl", TOOLS / "docker", TOOLS / "python3", READER,
                  INSTALL / "service/aspis-service.py", INSTALL / "service/prepare-vm.sh",
-                 INSTALL / "docker-gateway.py",
+                 INSTALL / "docker-gateway.py", INSTALL / "network/egress-proxy.py",
                  INSTALL / "registry-policy.sh", INSTALL / "colima.yaml"):
         trusted_installed_file(path)
 
@@ -97,11 +98,16 @@ def policy_inputs(snapshot):
         references = policy["approvedImages"]
     elif policy["version"] == 3 and set(policy) == {"version", "registryHosts", "approvedRepositoryPrefixes"}:
         references = policy["approvedRepositoryPrefixes"]
+    elif policy["version"] == 4 and set(policy) == {
+            "version", "registryHosts", "approvedRepositoryPrefixes", "signatureBaseURL", "trustedSignerPublicKey"}:
+        references = policy["approvedRepositoryPrefixes"]
+        if not all(isinstance(policy[key], str) and policy[key] for key in ("signatureBaseURL", "trustedSignerPublicKey")):
+            raise ValueError("signed policy requires a CI signer and signature URL")
     else:
         raise ValueError("invalid service policy snapshot")
 
     hosts = policy["registryHosts"]
-    repository_mode = policy["version"] == 3
+    repository_mode = policy["version"] in {3, 4}
     pattern = REPOSITORY_PREFIX if repository_mode else IMAGE_REF
     if (not isinstance(references, list) or not 1 <= len(references) <= 16
             or not all(isinstance(reference, str) and pattern.fullmatch(reference) for reference in references)
@@ -168,7 +174,13 @@ def prepare(env, snapshot, images, expected):
             terminate(setup, process_group=True)
 
 
-def serve(env, gid):
+def set_egress_hosts(hosts):
+    pending = STATE / "egress-hosts.new"
+    pending.write_text(hosts)
+    pending.replace(STATE / "egress-hosts")
+
+
+def serve(env, gid, proxy=None):
     raw = Path(env["COLIMA_HOME"]) / PROFILE / "docker.sock"
     remove_listener()
     try:
@@ -180,7 +192,13 @@ def serve(env, gid):
         registry_hosts = STATE / "applied-registry-hosts"
         snapshot.write_bytes(expected)
         registry_hosts.write_text(hosts)
+        if proxy is not None:
+            set_egress_hosts(hosts + BOOTSTRAP_HOSTS)
         prepare(env, registry_hosts, images, expected)
+        if proxy is not None:
+            set_egress_hosts(hosts)
+            if proxy.poll() is not None:
+                raise ValueError("the host egress proxy exited")
         if STOP.is_set() or read_policy(env) != expected:
             raise ValueError("forced service policy changed during startup")
 
@@ -191,6 +209,11 @@ def serve(env, gid):
             command.extend(["--docker-cli", TOOLS / "docker"])
             for prefix in prefixes:
                 command.extend(["--repository-prefix", prefix])
+        policy = json.loads(expected)
+        if policy["version"] == 4:
+            key = STATE / "trusted-signer.pem"
+            key.write_text(policy["trustedSignerPublicKey"])
+            command.extend(["--signature", policy["signatureBaseURL"], key])
         with subprocess.Popen(command, cwd=STATE, env=env, stdin=subprocess.DEVNULL) as gateway:
             announced = False
             deadline = time.monotonic() + 45
@@ -198,6 +221,8 @@ def serve(env, gid):
                 while not STOP.wait(3):
                     if gateway.poll() is not None:
                         raise ValueError("the Docker gateway exited")
+                    if proxy is not None and proxy.poll() is not None:
+                        raise ValueError("the host egress proxy exited")
                     if read_policy(env) != expected:
                         raise ValueError("forced service policy changed or was withdrawn")
                     if not announced:
@@ -230,7 +255,15 @@ def main():
         env, gid = environment()
         with (STATE / "service.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            serve(env, gid)
+            env["ASPIS_PROXY_SOCKET"] = str(STATE / "egress.sock")
+            set_egress_hosts("")
+            command = [TOOLS / "python3", "-I", INSTALL / "network/egress-proxy.py",
+                       env["ASPIS_PROXY_SOCKET"], STATE / "egress-hosts"]
+            with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL) as proxy:
+                try:
+                    serve(env, gid, proxy)
+                finally:
+                    terminate(proxy)
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"Aspis: {error}", file=sys.stderr)
         return 0 if STOP.is_set() else 1
