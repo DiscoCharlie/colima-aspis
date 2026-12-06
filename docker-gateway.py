@@ -31,6 +31,7 @@ TARGET = re.compile(r"(/v1\.[0-9]{1,3})?(/[a-zA-Z0-9/_.-]+)")
 CONTAINER = re.compile(rf"/containers/({CONTAINER_ID})(?:/(json|logs|start|wait|stop))?")
 RESPONSE_HEADERS = {"api-version", "content-type", "docker-experimental", "ostype"}
 API_AREAS = {"build", "containers", "exec", "images", "networks", "plugins", "swarm", "volumes"}
+RESOURCE_LIMITS = {"NanoCpus": 1_000_000_000, "Memory": 1 << 30, "MemorySwap": 1 << 30, "PidsLimit": 256}
 HOST_DEFAULTS = {
     "ConsoleSize": [0, 0],
     "LogConfig": {"Type": "", "Config": {}},
@@ -285,7 +286,8 @@ def approved_create(body, images):
             raise Denied(f"container option {key} is disabled")
 
     output["Image"] = reference
-    output["HostConfig"] = {"Runtime": "sysbox-runc", "NetworkMode": "none", "LogConfig": {"Type": "local"}}
+    output["HostConfig"] = {"Runtime": "sysbox-runc", "NetworkMode": "none", "LogConfig": {"Type": "local"},
+                            **RESOURCE_LIMITS}
     return output
 
 
@@ -313,6 +315,23 @@ def local_image_id(upstream, reference):
         return image_id
     finally:
         connection.close()
+
+
+def apply_resource_limits(upstream, container_id):
+    connection = DockerConnection(upstream)
+    try:
+        connection.request("POST", f"/containers/{container_id}/update", json.dumps(RESOURCE_LIMITS),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status == 200:
+            config = json.load(response)
+            if isinstance(config, dict) and not config.get("Warnings"):
+                return
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        connection.close()
+    raise Denied("could not enforce container resource limits", "resource_limits")
 
 
 class RepositoryImages:
@@ -507,7 +526,7 @@ class Request(BaseHTTPRequestHandler):
                 action = "remove"
             elif operation == "wait":
                 action = "wait"
-            elif operation == "start" and store is self.server.repository_store:
+            elif operation == "start":
                 action = "start"
 
         if action == "create":
@@ -596,6 +615,9 @@ class Request(BaseHTTPRequestHandler):
                 if original_id is not None and original_id != resolved_id:
                     raise Denied("registry digest no longer resolves to the original image", "image_unavailable")
                 image = reference, resolved_id
+            if action == "start":
+                apply_resource_limits(self.server.upstream, container_id)
+                self.check_policy()
             if action == "create":
                 body["Image"] = image[1] if image else self.server.images[body["Image"]]
                 body = json.dumps(body).encode()

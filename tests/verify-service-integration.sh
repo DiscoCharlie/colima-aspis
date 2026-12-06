@@ -75,6 +75,32 @@ managed() { docker --host "unix://$lab/front.sock" "$@"; }
 prepare prepare-first
 printf '%s\n' 'Private Colima VM prepared with Sysbox and registry rules.'
 start_gateway "$image" "$second_image"
+
+if managed create --pids-limit=-1 "$image" true > "$lab/pid-override-denied.log" 2>&1; then exit 1; fi
+grep -Fq 'HostConfig.PidsLimit is disabled' "$lab/pid-override-denied.log"
+bounded=$(managed create "$image" sleep 60)
+if managed update --pids-limit=-1 "$bounded" > "$lab/resource-update-denied.log" 2>&1; then exit 1; fi
+grep -Fq 'Colima gateway:' "$lab/resource-update-denied.log"
+# Simulate a container created before the resource limits were applied.
+docker --context colima-aspis update --pids-limit=-1 "$bounded" > /dev/null
+managed start "$bounded" > /dev/null
+pid=$(docker --context colima-aspis inspect --format '{{.State.Pid}}' "$bounded")
+colima ssh --profile aspis -- sudo sh -ec '
+    path=$(sed -n "s/^0:://p" "/proc/$1/cgroup")
+    [ -n "$path" ] && [ "$path" != / ]
+    while [ "${path##*/}" != "$2" ] && [ "${path##*/}" != "docker-$2.scope" ]; do
+        path=$(dirname "$path")
+        [ "$path" != / ] || exit 1
+    done
+    cd "/sys/fs/cgroup$path"
+    [ "$(cat cpu.max)" = "100000 100000" ]
+    [ "$(cat memory.max)" = 1073741824 ]
+    [ "$(cat memory.swap.max)" = 0 ]
+    [ "$(cat pids.max)" = 256 ]
+' sh "$pid" "$bounded"
+managed rm -f "$bounded" > /dev/null
+printf '%s\n' 'Sysbox workload cgroups enforced CPU, memory, swap and process limits.'
+
 set --
 for count in 1 2 3 4 5 6; do
     detached=$(managed run -d --pull=never "$image" sleep 60)

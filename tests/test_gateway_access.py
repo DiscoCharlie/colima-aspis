@@ -96,6 +96,21 @@ class EndpointAccessTest(unittest.TestCase):
                            "registry.example.org/approved/image:latest"):
             self.assertNotIn(repository + digest, images)
 
+    def test_engine_warning_prevents_start_when_resource_limit_was_discarded(self):
+        request = Mock(spec=gateway.Request)
+        request.client_address = (101, "a" * 32)
+        request.route.return_value = (f"/containers/{LEGACY}/start", None, "start", None, LEGACY)
+        request.server = Mock(repository_store=None, upstream="/unused")
+        response = io.BytesIO(b'{"Warnings":["Your kernel does not support swap limit capabilities."]}')
+        response.status = 200
+        with patch.object(gateway, "DockerConnection") as connect:
+            connect.return_value.getresponse.return_value = response
+            gateway.Request.proxy(request)
+            connect.return_value.request.assert_called_once()
+            self.assertEqual(connect.return_value.request.call_args.args[1], f"/containers/{LEGACY}/update")
+        request.server.audit.event.assert_called_once_with(101, 403, "resource_limits")
+        self.assertEqual(request.reply.call_args.args[0], 403)
+
     def test_gateway_separates_two_accounts_and_hides_legacy_rows(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="aspis-access.")))
         engine_socket, front = work / "engine", work / "front"

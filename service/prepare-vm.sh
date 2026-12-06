@@ -46,6 +46,10 @@ fi
 [ "$(guest dpkg-query -W -f='${Version}' sysbox-ce)" = '0.7.2.linux' ]
 guest systemctl is-active --quiet sysbox
 [ "$(guest docker info --format '{{.DefaultRuntime}}')" = sysbox-runc ]
+if [ "$(guest docker info --format '{{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}')" != 'true true true true' ]; then
+    printf '%s\n' 'Docker must support CPU, memory, swap and process limits.' >&2
+    exit 1
+fi
 guest sh -ec 'mounts=$(findmnt -rn -o FSTYPE); ! printf "%s\n" "$mounts" | grep -Ex "virtiofs|9p|fuse.sshfs"'
 guest sudo tee /etc/colima-registry-hosts < "$policy" > /dev/null
 guest sudo sh -s < "$source_dir/registry-policy.sh"
