@@ -47,6 +47,8 @@ let allowedPolicyKeys: Set<String> = [
     "MinVMGeneration",
     "MaxVMAgeDays",
     "AllowImageLoad",
+    "AllowLegacyBuild",
+    "AllowBuildSecrets",
 ]
 
 func reject(_ message: String) -> Never {
@@ -219,6 +221,14 @@ func samplePolicyDictionary(from profilePath: String) -> Any {
     }
 }
 
+func parseOptionalBool(_ policy: [String: Any], key: String) -> Bool {
+    guard let raw = policy[key] else { return false }
+    guard let parsed = isStrictBool(raw) else {
+        reject("\(policyKey).\(key) must be a boolean.")
+    }
+    return parsed
+}
+
 func writeNormalizedPolicy(_ value: Any?) {
     guard let policy = value as? [String: Any] else {
         reject("\(policyKey) must be a dictionary.")
@@ -244,21 +254,18 @@ func writeNormalizedPolicy(_ value: Any?) {
     let deniedMounts = normalizeDeniedSubpaths(policy["DeniedMountSubpaths"])
     let deniedEnvs = normalizeDeniedEnvPatterns(policy["DeniedEnvPatterns"])
 
-    var allowImageLoad = false
-    if let rawLoad = policy["AllowImageLoad"] {
-        guard let parsed = isStrictBool(rawLoad) else {
-            reject("\(policyKey).AllowImageLoad must be a boolean.")
-        }
-        allowImageLoad = parsed
-    }
+    let allowImageLoad = parseOptionalBool(policy, key: "AllowImageLoad")
+    let allowLegacyBuild = parseOptionalBool(policy, key: "AllowLegacyBuild")
+    let allowBuildSecrets = parseOptionalBool(policy, key: "AllowBuildSecrets")
 
-    if !proxyHosts.isEmpty {
-        for entry in allowPull {
-            let host = String(entry.split(separator: "/", maxSplits: 1)[0])
-            let effectiveHost = ["docker.io", "index.docker.io"].contains(host) ? "registry-1.docker.io" : host
-            guard proxyHosts.contains(effectiveHost) else {
-                reject("DaemonProxyHosts must include the registry host \(effectiveHost) for AllowedPullRegistries entry \(entry).")
-            }
+    guard !proxyHosts.isEmpty else {
+        reject("DaemonProxyHosts is required so BuildKit FROM pulls cannot bypass AllowedPullRegistries.")
+    }
+    for entry in allowPull {
+        let host = String(entry.split(separator: "/", maxSplits: 1)[0])
+        let effectiveHost = ["docker.io", "index.docker.io"].contains(host) ? "registry-1.docker.io" : host
+        guard proxyHosts.contains(effectiveHost) else {
+            reject("DaemonProxyHosts must include the registry host \(effectiveHost) for AllowedPullRegistries entry \(entry).")
         }
     }
 
@@ -273,6 +280,8 @@ func writeNormalizedPolicy(_ value: Any?) {
         "minVMGeneration": minVMGen,
         "maxVMAgeDays": maxVMAgeDays,
         "allowImageLoad": allowImageLoad,
+        "allowLegacyBuild": allowLegacyBuild,
+        "allowBuildSecrets": allowBuildSecrets,
     ]
 
     do {

@@ -278,3 +278,93 @@ func TestDaemonProxyAllowAndDeny(t *testing.T) {
 		t.Fatalf("expected 405 for non-CONNECT method, got %d", rec.Code)
 	}
 }
+
+func TestBuildHardeningControls(t *testing.T) {
+	eng := NewEngine(testPolicy(), NewAuditor(&bytes.Buffer{}))
+
+	// Normal BuildKit session (filesync + registry auth) is allowed.
+	allow, reason, msg := eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/session",
+		RequestHeaders: map[string]string{
+			"X-Docker-Expose-Session-Grpc-Method": "/moby.filesync.v1.FileSync/DiffCopy,/moby.filesync.v1.Auth/Credentials",
+		},
+	})
+	if !allow {
+		t.Fatalf("expected standard BuildKit session allowed, got deny (%s): %s", reason, msg)
+	}
+
+	// BuildKit SSH forwarding (--ssh) is always denied.
+	allow, reason, _ = eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/session",
+		RequestHeaders: map[string]string{
+			"x-docker-expose-session-grpc-method": "/moby.filesync.v1.FileSync/DiffCopy,/moby.sshforward.v1.SSH/ForwardAgent",
+		},
+	})
+	if allow || reason != "build_ssh_forwarding_denied" {
+		t.Fatalf("expected build_ssh_forwarding_denied, got allow=%v reason=%q", allow, reason)
+	}
+
+	// BuildKit host secret streaming (--secret) is denied by default.
+	allow, reason, _ = eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/session",
+		RequestHeaders: map[string]string{
+			"X-Docker-Expose-Session-Grpc-Method": "/moby.buildkit.secrets.v1.Secrets/GetSecret",
+		},
+	})
+	if allow || reason != "build_secrets_denied" {
+		t.Fatalf("expected build_secrets_denied, got allow=%v reason=%q", allow, reason)
+	}
+
+	// Legacy builder (DOCKER_BUILDKIT=0) is denied by default.
+	allow, reason, _ = eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/build?t=myapp:dev",
+	})
+	if allow || reason != "legacy_build_denied" {
+		t.Fatalf("expected legacy_build_denied, got allow=%v reason=%q", allow, reason)
+	}
+
+	// When legacy builder is explicitly enabled, unsafe flags and secret build args stay blocked.
+	p := testPolicy()
+	p.AllowLegacyBuild = true
+	p.AllowBuildSecrets = true
+	eng.UpdatePolicy(p)
+
+	allow, reason, msg = eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/build?t=myapp:dev&buildargs=%7B%22APP_ENV%22%3A%22dev%22%7D",
+	})
+	if !allow {
+		t.Fatalf("expected clean legacy build allowed when enabled, got deny (%s): %s", reason, msg)
+	}
+
+	for _, tc := range []struct {
+		uri        string
+		wantReason string
+	}{
+		{"/v1.47/build?remote=https://example.com/repo.git", "remote_build_context_denied"},
+		{"/v1.47/build?networkmode=host", "host_namespace"},
+		{"/v1.47/build?securityopt=seccomp=unconfined", "disallowed_security_opt"},
+		{"/v1.47/build?buildargs=%7B%22AWS_SECRET_ACCESS_KEY%22%3A%22x%22%7D", "denied_build_arg"},
+	} {
+		allow, reason, _ := eng.Evaluate(authZRequest{RequestMethod: http.MethodPost, RequestURI: tc.uri})
+		if allow || reason != tc.wantReason {
+			t.Fatalf("uri %s: expected %q, got allow=%v reason=%q", tc.uri, tc.wantReason, allow, reason)
+		}
+	}
+
+	// Even with AllowBuildSecrets enabled, SSH forwarding remains hard-blocked.
+	allow, reason, _ = eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/session",
+		RequestHeaders: map[string]string{
+			"X-Docker-Expose-Session-Grpc-Method": "/moby.sshforward.v1.SSH/CheckAgent",
+		},
+	})
+	if allow || reason != "build_ssh_forwarding_denied" {
+		t.Fatalf("expected SSH forwarding still blocked, got allow=%v reason=%q", allow, reason)
+	}
+}

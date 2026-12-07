@@ -39,7 +39,11 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
   - Host devices (`Devices`, `DeviceRequests`, `DeviceCgroupRules`)
   - Added Linux capabilities (`CapAdd`) and unconfined `SecurityOpt` overrides
   - Mounting `docker.sock` or any host path outside the configured workspace root
-- **Known runtime boundary**: Sysbox CE shares a single subordinate UID/GID range across containers (blocking host-root escalation while not assigning distinct UID ranges per container).
+- **BuildKit hardening**:
+  - `POST /session` hard-blocks SSH agent forwarding into builds (`moby.sshforward.v1.SSH` / `docker build --ssh`) and blocks host secret streaming (`moby.buildkit.secrets.v1.Secrets` / `docker build --secret`) by default (`AllowBuildSecrets: false`).
+  - Legacy non-BuildKit builds (`DOCKER_BUILDKIT=0` / `POST /build`) are disabled by default (`AllowLegacyBuild: false`); when enabled, `aspis-authz` blocks remote URL contexts, `--network=host`, unconfined `SecurityOpt`, and `--build-arg` keys matching `DeniedEnvPatterns`.
+  - Docker daemon configuration enables BuildKit without `security.insecure` or `network.host` entitlements, and requires `DaemonProxyHosts` so BuildKit `FROM` pulls are always gated through `aspis-authz`'s daemon-only loopback `CONNECT` proxy (`127.0.0.1:3128`) without affecting container networking.
+- **Known runtime boundary**: Sysbox CE shares a single subordinate UID/GID range across containers (blocking host-root escalation while not assigning distinct UID ranges per container). Docker's embedded BuildKit worker runs `RUN` steps inside the VM without Sysbox user-namespace isolation; pair BuildKit hardening above with trusted corporate base images and VM rotation.
 - **Required companion control**: Pair Aspis with endpoint binary blocking (e.g., Carbon Black, Santa, or Jamf Blueprints) to deny execution of unmanaged container runtimes (`colima`, `limactl`, `dockerd`, Podman, OrbStack, Rancher Desktop, Docker Desktop) outside `/Library/Application Support/Aspis`.
 
 ### 2. Credential & Secret Boundary
@@ -52,7 +56,7 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 ### 3. Private Registry Governance & Push Prevention
 
 - **Private registry pulls only**: `aspis-authz` restricts `docker pull` (`/images/create`) and explicit-registry container starts to `AllowedPullRegistries` (e.g., corporate private ECR prefixes) and disables `docker load` and `docker import` by default.
-- **BuildKit `FROM` pull enforcement**: When `DaemonProxyHosts` is configured in policy, `aspis-authz` runs a minimal loopback `HTTP CONNECT` proxy (`127.0.0.1:3128`) wired only into `docker.service` (`HTTP_PROXY`/`HTTPS_PROXY`). BuildKit honors this proxy for `FROM` pulls while containers retain full unrestricted networking.
+- **BuildKit `FROM` pull enforcement**: `DaemonProxyHosts` is mandatory in policy. `aspis-authz` runs a minimal loopback `HTTP CONNECT` proxy (`127.0.0.1:3128`) wired only into `docker.service` (`HTTP_PROXY`/`HTTPS_PROXY`). BuildKit honors this proxy for `FROM` pulls while containers retain full unrestricted networking.
 - **Public `docker push` hard-blocked**: `aspis-authz` always denies pushing to Docker Hub (`docker.io`, `index.docker.io`, `registry-1.docker.io`) and denies all pushes by default unless an explicit private prefix is configured in `AllowedPushRegistries`.
 - **Required companion control**: Harden the upstream private registry itself with continuous vulnerability scanning and curated, policy-gated upstream pull-through mirrors so the client-side registry gate provides genuine supply-chain assurance.
 

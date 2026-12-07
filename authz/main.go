@@ -50,6 +50,8 @@ type Policy struct {
 	DeniedMountSubpaths   []string `json:"deniedMountSubpaths"`
 	DeniedEnvPatterns     []string `json:"deniedEnvPatterns"`
 	AllowImageLoad        bool     `json:"allowImageLoad"`
+	AllowLegacyBuild      bool     `json:"allowLegacyBuild"`
+	AllowBuildSecrets     bool     `json:"allowBuildSecrets"`
 }
 
 type authZRequest struct {
@@ -192,6 +194,9 @@ func loadPolicy(policyPath string) (Policy, error) {
 	if len(p.AllowedPullRegistries) == 0 {
 		return Policy{}, errors.New("allowedPullRegistries must not be empty")
 	}
+	if len(p.DaemonProxyHosts) == 0 {
+		return Policy{}, errors.New("daemonProxyHosts must not be empty")
+	}
 	return normalizePolicy(p), nil
 }
 
@@ -233,7 +238,9 @@ func (e *Engine) Evaluate(req authZRequest) (bool, string, string) {
 		}
 		return true, "", ""
 	case method == http.MethodPost && route == "/build":
-		return evaluateLegacyBuild(parsed.Query())
+		return evaluateLegacyBuild(p, parsed.Query())
+	case method == http.MethodPost && route == "/session":
+		return evaluateBuildSession(p, req.RequestHeaders)
 	default:
 		return true, "", ""
 	}
@@ -333,14 +340,52 @@ func evaluateExecCreate(p Policy, body []byte) (bool, string, string) {
 	return validateEnvList(p, cfg.Env)
 }
 
-func evaluateLegacyBuild(query url.Values) (bool, string, string) {
+func evaluateLegacyBuild(p Policy, query url.Values) (bool, string, string) {
+	if !p.AllowLegacyBuild {
+		return false, "legacy_build_denied", "aspis: legacy docker builder (DOCKER_BUILDKIT=0) is disabled by policy; use BuildKit"
+	}
+	if strings.TrimSpace(query.Get("remote")) != "" {
+		return false, "remote_build_context_denied", "aspis: remote URL build contexts are prohibited"
+	}
 	if strings.EqualFold(strings.TrimSpace(query.Get("networkmode")), "host") {
 		return false, "host_namespace", "aspis: host networking during docker build is prohibited"
 	}
 	for _, opt := range query["securityopt"] {
 		low := strings.ToLower(opt)
-		if strings.Contains(low, "unconfined") || strings.Contains(low, "privileged") {
+		if strings.Contains(low, "unconfined") ||
+			strings.Contains(low, "privileged") ||
+			strings.Contains(low, "label=disable") ||
+			strings.Contains(low, "label:disable") {
 			return false, "disallowed_security_opt", "aspis: unconfined build security options are prohibited"
+		}
+	}
+	if rawArgs := strings.TrimSpace(query.Get("buildargs")); rawArgs != "" {
+		var buildArgs map[string]*string
+		if err := json.Unmarshal([]byte(rawArgs), &buildArgs); err != nil {
+			return false, "invalid_build_args", "aspis: could not parse buildargs payload"
+		}
+		keys := make([]string, 0, len(buildArgs))
+		for k := range buildArgs {
+			keys = append(keys, k)
+		}
+		if ok, _, msg := validateEnvList(p, keys); !ok {
+			return false, "denied_build_arg", strings.Replace(msg, "environment variable", "build arg", 1)
+		}
+	}
+	return true, "", ""
+}
+
+func evaluateBuildSession(p Policy, headers map[string]string) (bool, string, string) {
+	for k, v := range headers {
+		if !strings.EqualFold(strings.TrimSpace(k), "X-Docker-Expose-Session-Grpc-Method") {
+			continue
+		}
+		low := strings.ToLower(v)
+		if strings.Contains(low, "sshforward") {
+			return false, "build_ssh_forwarding_denied", "aspis: SSH agent forwarding into docker build (--ssh) is prohibited"
+		}
+		if !p.AllowBuildSecrets && strings.Contains(low, "buildkit.secrets") {
+			return false, "build_secrets_denied", "aspis: streaming host secrets into docker build (--secret) is prohibited by policy"
 		}
 	}
 	return true, "", ""
@@ -599,6 +644,7 @@ func shouldAuditAllow(method, route string) bool {
 		route == "/images/create" ||
 		route == "/images/load" ||
 		route == "/build" ||
+		route == "/session" ||
 		pushRoutePattern.MatchString(route)
 }
 

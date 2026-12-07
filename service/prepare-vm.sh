@@ -16,13 +16,20 @@ vm_state_out=$5
 
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 authz_bin="$source_dir/bin/aspis-authz-linux-arm64"
+checksum_manifest="$source_dir/service/checksums.sha256"
 [ -f "$authz_bin" ] || { printf '%s\n' "Missing Linux ARM64 AuthZ binary: $authz_bin" >&2; exit 1; }
+
+# Verify installed service integrity against the packaged SHA-256 manifest when present.
+if [ -f "$checksum_manifest" ]; then
+    (cd "$source_dir" && /usr/bin/shasum -a 256 -c "$checksum_manifest" > /dev/null)
+fi
 
 profile_dir="$COLIMA_HOME/aspis"
 profile_config="$profile_dir/colima.yaml"
 sysbox_version='0.7.2'
 sysbox_deb="sysbox-ce_${sysbox_version}.linux_arm64.deb"
 sysbox_sha256='b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9'
+prestaged_sysbox="$source_dir/toolchain/share/sysbox/$sysbox_deb"
 
 guest() { colima ssh --profile aspis -- "$@"; }
 
@@ -71,14 +78,18 @@ fi
 
 colima start aspis --template=false --activate=false --ssh-config=false --ssh-agent=false
 
-# Install checksum-pinned Sysbox CE on first VM boot.
+# Install checksum-pinned Sysbox CE on first VM boot (prefer pre-staged local .deb).
 if [ ! -f "$profile_dir/aspis-runtime-ready" ]; then
-    download=$(mktemp "$TMPDIR/sysbox.XXXXXX")
-    trap 'rm -f "$download"' EXIT
-    /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 -o "$download" \
-        "https://github.com/nestybox/sysbox/releases/download/v${sysbox_version}/${sysbox_deb}"
-    printf '%s  %s\n' "$sysbox_sha256" "$download" | /usr/bin/shasum -a 256 -c -
-    guest sh -c 'cat > "/tmp/$1"' sh "$sysbox_deb" < "$download"
+    if [ -f "$prestaged_sysbox" ] && [ ! -L "$prestaged_sysbox" ]; then
+        deb_source=$prestaged_sysbox
+    else
+        deb_source=$(mktemp "$TMPDIR/sysbox.XXXXXX")
+        trap 'rm -f "$deb_source"' EXIT
+        /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 -o "$deb_source" \
+            "https://github.com/nestybox/sysbox/releases/download/v${sysbox_version}/${sysbox_deb}"
+    fi
+    printf '%s  %s\n' "$sysbox_sha256" "$deb_source" | /usr/bin/shasum -a 256 -c -
+    guest sh -c 'cat > "/tmp/$1"' sh "$sysbox_deb" < "$deb_source"
     guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -q update
     guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -qy install "/tmp/$sysbox_deb"
     guest rm -f "/tmp/$sysbox_deb"
@@ -111,12 +122,10 @@ StandardError=journal
 WantedBy=multi-user.target
 UNIT
 
-# Configure optional daemon-only HTTPS proxy so BuildKit FROM pulls obey DaemonProxyHosts
-# without affecting container networking.
-has_proxy=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("yes" if p.get("daemonProxyHosts") else "no")' "$policy_json")
+# Wire docker.service to aspis-authz's loopback HTTPS CONNECT proxy so BuildKit FROM pulls
+# obey DaemonProxyHosts without affecting container networking.
 guest sudo mkdir -p /etc/systemd/system/docker.service.d
-if [ "$has_proxy" = "yes" ]; then
-    guest sudo tee /etc/systemd/system/docker.service.d/aspis-authz.conf > /dev/null <<'DROPIN'
+guest sudo tee /etc/systemd/system/docker.service.d/aspis-authz.conf > /dev/null <<'DROPIN'
 [Unit]
 Requires=aspis-authz.service
 After=aspis-authz.service
@@ -126,15 +135,8 @@ Environment="HTTP_PROXY=http://127.0.0.1:3128"
 Environment="HTTPS_PROXY=http://127.0.0.1:3128"
 Environment="NO_PROXY=localhost,127.0.0.1"
 DROPIN
-else
-    guest sudo tee /etc/systemd/system/docker.service.d/aspis-authz.conf > /dev/null <<'DROPIN'
-[Unit]
-Requires=aspis-authz.service
-After=aspis-authz.service
-DROPIN
-fi
 
-# Ensure Docker daemon configuration enforces sysbox-runc, aspis-authz, and BuildKit without insecure entitlements.
+# Enforce sysbox-runc, aspis-authz, and BuildKit without insecure entitlements.
 guest sudo sh -eu -c '
 cat > /etc/docker/daemon.json <<JSON
 {
@@ -142,6 +144,12 @@ cat > /etc/docker/daemon.json <<JSON
   "authorization-plugins": ["aspis-authz"],
   "features": {
     "buildkit": true
+  },
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultKeepStorage": "10GB"
+    }
   },
   "runtimes": {
     "sysbox-runc": {
@@ -156,12 +164,17 @@ systemctl restart aspis-authz.service
 systemctl restart docker.service
 '
 
-# Verify guest invariants before exposing the socket.
+# Verify guest runtime, AuthZ, BuildKit proxy, and workspace isolation invariants.
 guest systemctl is-active --quiet sysbox
 guest systemctl is-active --quiet aspis-authz
 guest systemctl is-active --quiet docker
 [ "$(guest docker info --format '{{.DefaultRuntime}}')" = 'sysbox-runc' ]
 guest docker info --format '{{json .Plugins.Authorization}}' | grep -q 'aspis-authz'
+[ "$(guest docker info --format '{{.HTTPProxy}} {{.HTTPSProxy}}')" = 'http://127.0.0.1:3128 http://127.0.0.1:3128' ]
+guest sh -eu -c '
+! grep -Eq "security\.insecure|network\.host" /etc/docker/daemon.json
+[ "$(stat -c %a /run/docker/plugins/aspis-authz.sock)" = "600" ]
+'
 
 # Confirm ONLY the approved workspace mount is shared via virtiofs (never $HOME).
 guest sh -eu -c '

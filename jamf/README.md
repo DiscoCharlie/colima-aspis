@@ -11,13 +11,15 @@ Edit [aspis-policy.mobileconfig](aspis-policy.mobileconfig) under domain `org.ex
 | `Version` | Integer | Schema version (`1`). |
 | `AllowedPullRegistries` | Array of String | Approved private corporate registry hosts or `host/prefix` values (e.g., `123456789012.dkr.ecr.eu-west-1.amazonaws.com`). |
 | `AllowedPushRegistries` | Array of String | Optional private push prefixes. Leave empty (`[]`) to block all `docker push`. Public Docker Hub hosts are always rejected. |
-| `DaemonProxyHosts` | Array of String | Optional exact HTTPS hostnames the Docker daemon / BuildKit may reach for image & layer pulls (include regional blob/S3 redirect hosts for ECR). Leaves container networking untouched. |
+| `DaemonProxyHosts` | Array of String | Required exact HTTPS hostnames the Docker daemon / BuildKit may reach for image & layer pulls (include regional blob/S3 redirect hosts for ECR). Leaves container networking untouched. |
 | `WorkspaceSubpath` | String | Relative directory under the developer's home mounted into the VM (default `workspace`, never `$HOME`). |
 | `DeniedMountSubpaths` | Array of String | Path segments blocked from bind mounting even if copied inside the workspace (defaults include `.aws`, `.ssh`, `.kube`, `.gnupg`, `.docker`). |
-| `DeniedEnvPatterns` | Array of String | Case-insensitive variable names or glob patterns blocked on container create and `exec`. |
+| `DeniedEnvPatterns` | Array of String | Case-insensitive variable names or glob patterns blocked on container create, `exec`, and legacy `--build-arg`. |
 | `MinVMGeneration` | Integer | Minimum required VM generation. Increment to trigger immediate fleet-wide VM recreation on CVE advisories. |
 | `MaxVMAgeDays` | Integer | Maximum VM age in days before scheduled rotation (e.g., `30`). |
 | `AllowImageLoad` | Boolean | Whether `docker load` is permitted (default `false`). |
+| `AllowLegacyBuild` | Boolean | Whether legacy `DOCKER_BUILDKIT=0` builds (`POST /build`) are permitted (default `false`). |
+| `AllowBuildSecrets` | Boolean | Whether `docker build --secret` streaming from the macOS host is permitted (default `false`; `--ssh` is always blocked). |
 
 Validate the profile locally before signing and uploading to **Jamf Pro → Computers → Configuration Profiles**:
 
@@ -33,12 +35,15 @@ Sign the `.mobileconfig` profile and scope it to the target macOS fleet.
 Build on an Apple Silicon Mac with Xcode Command Line Tools and Go 1.22+:
 
 ```sh
-sh jamf/build-toolchain-pkg.sh /tmp/AspisToolchain.pkg --sign 'Developer ID Installer: Your Organization (TEAMID)'
-sh jamf/build-service-pkg.sh /tmp/AspisService.pkg --sign 'Developer ID Installer: Your Organization (TEAMID)'
+sh jamf/build-toolchain-pkg.sh /tmp/AspisToolchain.pkg \
+    --sign 'Developer ID Installer: Your Organization (TEAMID)'
+sh jamf/build-service-pkg.sh /tmp/AspisService.pkg \
+    --sign 'Developer ID Installer: Your Organization (TEAMID)' \
+    --app-sign 'Developer ID Application: Your Organization (TEAMID)'
 ```
 
-- `AspisToolchain.pkg` installs checksum-verified **stock** Colima, **stock** Lima, Docker CLI, and Python under `/Library/Application Support/Aspis/toolchain`.
-- `AspisService.pkg` compiles `aspis-policy-reader` (macOS ARM64), cross-compiles `aspis-authz-linux-arm64` (static Go binary, zero third-party dependencies), and stages the LaunchDaemon scripts and `newsyslog` config under `/Library/Application Support/Aspis`.
+- `AspisToolchain.pkg` installs checksum-verified **stock** Colima, **stock** Lima (verifying `arm64`, signature, and Apple Virtualization entitlement), Docker CLI, Python, a pre-staged `sysbox-ce` `.deb` for offline/proxied VM provisioning, and `share/toolchain-manifest.json` under `/Library/Application Support/Aspis/toolchain`.
+- `AspisService.pkg` compiles `aspis-policy-reader` (macOS ARM64, hardened runtime when `--app-sign` is passed), enforces zero third-party Go modules, runs `go vet` and `go test -race`, cross-compiles a reproducible static Linux ARM64 `aspis-authz-linux-arm64` binary (`-mod=readonly -buildvcs=false -trimpath`), writes `service/checksums.sha256` (verified by `prepare-vm.sh` before provisioning), and verifies the final `.pkg` payload manifest.
 
 ## 3. Activate the Managed Service
 

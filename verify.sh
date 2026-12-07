@@ -1,6 +1,7 @@
 #!/bin/sh
-# Run the Aspis offline verification suite (policy validation, Go AuthZ tests,
-# Python supervisor/relay unit tests, and plist/shell syntax checks).
+# Run the Aspis offline verification suite (policy validation, Go vet/race tests,
+# zero-dependency check, reproducible Linux ARM64 cross-compile, Python tests,
+# and plist/shell syntax checks).
 set -eu
 
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -21,11 +22,20 @@ printf '==> Validating policy-reader.swift against sample profile\n'
 swift policy-reader.swift --validate-profile jamf/aspis-policy.mobileconfig > /dev/null
 
 if command -v go > /dev/null 2>&1; then
-    printf '==> Running Go Docker AuthZ plugin tests and Linux ARM64 cross-compile check\n'
+    printf '==> Running Go Docker AuthZ plugin checks, race tests, and reproducible ARM64 build\n'
     (
         cd authz
-        go test -v ./...
-        GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /dev/null .
+        export GOTOOLCHAIN=local GOWORK=off
+        modules=$(go list -m all)
+        [ "$(printf '%s\n' "$modules" | /usr/bin/wc -l | /usr/bin/tr -d ' ')" = '1' ] || {
+            printf 'Unexpected third-party Go modules:\n%s\n' "$modules" >&2
+            exit 1
+        }
+        go vet ./...
+        go test -race -v ./...
+        CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -mod=readonly -buildvcs=false -trimpath -ldflags='-s -w' \
+            -o /dev/null .
     )
 else
     printf 'WARNING: go not found on PATH; skipping Go AuthZ plugin tests.\n' >&2

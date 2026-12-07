@@ -79,6 +79,35 @@ class PolicyReaderTests(unittest.TestCase):
         self.assertEqual(parsed["minVMGeneration"], 1)
         self.assertEqual(parsed["maxVMAgeDays"], 30)
         self.assertFalse(parsed["allowImageLoad"])
+        self.assertFalse(parsed["allowLegacyBuild"])
+        self.assertFalse(parsed["allowBuildSecrets"])
+
+    def test_rejects_missing_daemon_proxy_hosts(self):
+        profile = self.write_profile(
+            {
+                "Version": 1,
+                "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                "MinVMGeneration": 1,
+                "MaxVMAgeDays": 30,
+            }
+        )
+        res = self.run_validate(profile)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("DaemonProxyHosts", res.stderr)
+
+    def test_rejects_non_bool_build_flags(self):
+        profile = self.write_profile(
+            {
+                "Version": 1,
+                "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                "AllowLegacyBuild": "yes",
+                "MinVMGeneration": 1,
+                "MaxVMAgeDays": 30,
+            }
+        )
+        res = self.run_validate(profile)
+        self.assertNotEqual(res.returncode, 0)
 
     def test_rejects_public_docker_hub_push(self):
         profile = self.write_profile(
@@ -86,6 +115,7 @@ class PolicyReaderTests(unittest.TestCase):
                 "Version": 1,
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "AllowedPushRegistries": ["docker.io/myteam"],
+                "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "MinVMGeneration": 1,
                 "MaxVMAgeDays": 30,
             }
@@ -99,6 +129,7 @@ class PolicyReaderTests(unittest.TestCase):
             {
                 "Version": 1,
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "WorkspaceSubpath": ".ssh",
                 "MinVMGeneration": 1,
                 "MaxVMAgeDays": 30,

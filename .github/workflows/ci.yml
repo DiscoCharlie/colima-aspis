@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify & Package (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Run verification suite
+        run: sh verify.sh
+
+      - name: Build and inspect service installer package
+        run: |
+          pkg=$(mktemp -u /tmp/AspisService-ci.XXXXXX).pkg
+          trap 'rm -f "$pkg"' EXIT
+          sh jamf/build-service-pkg.sh "$pkg"
+          pkgutil --payload-files "$pkg"
+
+      - name: Build and inspect policy reader package
+        run: |
+          pkg=$(mktemp -u /tmp/AspisPolicyReader-ci.XXXXXX).pkg
+          trap 'rm -f "$pkg"' EXIT
+          sh jamf/build-policy-reader-pkg.sh "$pkg"
+          pkgutil --payload-files "$pkg"
