@@ -1,4 +1,4 @@
-// Aspis Docker Engine Authorization Plugin and optional daemon-only HTTPS CONNECT proxy.
+// Aspis Docker Engine Authorization Plugin and daemon-only HTTPS CONNECT proxy.
 // Zero third-party dependencies (Go standard library only) for easy security auditing.
 package main
 
@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -30,9 +31,25 @@ const (
 
 var (
 	apiVersionPrefix = regexp.MustCompile(`^/v[0-9]+(?:\.[0-9]+)?`)
-	execRoutePattern = regexp.MustCompile(`^/containers/[^/]+/exec$`)
-	pushRoutePattern = regexp.MustCompile(`^/images/(.+)/push$`)
-	publicDockerHub  = map[string]bool{
+
+	// Strict route allowlist patterns (fail-closed default deny).
+	containerIDPattern     = regexp.MustCompile(`^/containers/[^/]+$`)
+	containerGetPattern    = regexp.MustCompile(`^/containers/[^/]+/(json|logs|top|stats|changes|archive)$`)
+	containerArchivePath   = regexp.MustCompile(`^/containers/[^/]+/archive$`)
+	containerPostAction    = regexp.MustCompile(`^/containers/[^/]+/(start|stop|restart|kill|pause|unpause|wait|attach|resize|rename)$`)
+	containerExecPattern   = regexp.MustCompile(`^/containers/[^/]+/exec$`)
+	execGetPattern         = regexp.MustCompile(`^/exec/[^/]+/json$`)
+	execPostPattern        = regexp.MustCompile(`^/exec/[^/]+/(start|resize)$`)
+	imageGetPattern        = regexp.MustCompile(`^/images/.+/(json|history)$`)
+	imageTagPattern        = regexp.MustCompile(`^/images/.+/tag$`)
+	imagePushPattern       = regexp.MustCompile(`^/images/(.+)/push$`)
+	imageDeletePattern     = regexp.MustCompile(`^/images/.+$`)
+	networkIDPattern       = regexp.MustCompile(`^/networks/[^/]+$`)
+	networkPostAction      = regexp.MustCompile(`^/networks/[^/]+/(connect|disconnect)$`)
+	volumeNamePattern      = regexp.MustCompile(`^/volumes/[^/]+$`)
+	validVolumeNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+	publicDockerHub = map[string]bool{
 		"docker.io":               true,
 		"index.docker.io":         true,
 		"registry-1.docker.io":    true,
@@ -93,9 +110,30 @@ type hostConfig struct {
 }
 
 type mountSpec struct {
-	Type   string `json:"Type"`
-	Source string `json:"Source"`
-	Target string `json:"Target"`
+	Type          string         `json:"Type"`
+	Source        string         `json:"Source"`
+	Target        string         `json:"Target"`
+	VolumeOptions *volumeOptions `json:"VolumeOptions,omitempty"`
+}
+
+type volumeOptions struct {
+	DriverConfig *volumeDriverConfig `json:"DriverConfig,omitempty"`
+}
+
+type volumeDriverConfig struct {
+	Name    string            `json:"Name"`
+	Options map[string]string `json:"Options"`
+}
+
+type volumeCreateRequest struct {
+	Name       string            `json:"Name"`
+	Driver     string            `json:"Driver"`
+	DriverOpts map[string]string `json:"DriverOpts"`
+}
+
+type networkCreateRequest struct {
+	Name   string `json:"Name"`
+	Driver string `json:"Driver"`
 }
 
 type execCreateRequest struct {
@@ -208,7 +246,7 @@ func stripAPIVersion(rawPath string) string {
 	return stripped
 }
 
-// Evaluate inspects a Docker Engine API request and returns allow/deny plus a stable reason code.
+// Evaluate inspects a Docker Engine API request using a strict fail-closed route allowlist.
 func (e *Engine) Evaluate(req authZRequest) (bool, string, string) {
 	p := e.Policy()
 	method := strings.ToUpper(strings.TrimSpace(req.RequestMethod))
@@ -219,31 +257,125 @@ func (e *Engine) Evaluate(req authZRequest) (bool, string, string) {
 	route := stripAPIVersion(parsed.Path)
 
 	switch {
+	// Health, metadata, and registry login.
+	case (method == http.MethodGet || method == http.MethodHead) &&
+		(route == "/_ping" || route == "/version" || route == "/info" || route == "/events" || route == "/system/df"):
+		return true, "", ""
+	case method == http.MethodPost && route == "/auth":
+		return true, "", ""
+
+	// Containers.
+	case method == http.MethodGet && route == "/containers/json":
+		return true, "", ""
 	case method == http.MethodPost && route == "/containers/create":
 		return evaluateContainerCreate(p, req.RequestBody)
-	case method == http.MethodPost && execRoutePattern.MatchString(route):
+	case method == http.MethodPost && route == "/containers/prune":
+		return true, "", ""
+	case method == http.MethodGet && containerGetPattern.MatchString(route):
+		return true, "", ""
+	case (method == http.MethodHead || method == http.MethodPut) && containerArchivePath.MatchString(route):
+		return true, "", ""
+	case method == http.MethodPost && containerPostAction.MatchString(route):
+		return true, "", ""
+	case method == http.MethodPost && containerExecPattern.MatchString(route):
 		return evaluateExecCreate(p, req.RequestBody)
+	case method == http.MethodDelete && containerIDPattern.MatchString(route):
+		return true, "", ""
+
+	// Exec.
+	case method == http.MethodGet && execGetPattern.MatchString(route):
+		return true, "", ""
+	case method == http.MethodPost && execPostPattern.MatchString(route):
+		return true, "", ""
+
+	// Images.
+	case method == http.MethodGet && (route == "/images/json" || imageGetPattern.MatchString(route)):
+		return true, "", ""
 	case method == http.MethodPost && route == "/images/create":
 		return evaluateImageCreate(p, parsed.Query())
-	case method == http.MethodPost && pushRoutePattern.MatchString(route):
-		matches := pushRoutePattern.FindStringSubmatch(route)
-		imageName, err := url.PathUnescape(matches[1])
-		if err != nil || imageName == "" {
-			return false, "invalid_push_target", "aspis: invalid image push target"
-		}
-		return evaluateImagePush(p, imageName)
+	case method == http.MethodPost && route == "/images/prune":
+		return true, "", ""
 	case method == http.MethodPost && route == "/images/load":
 		if !p.AllowImageLoad {
 			return false, "image_load_denied", "aspis: docker load is disabled by policy; pull from an approved registry"
 		}
 		return true, "", ""
-	case method == http.MethodPost && route == "/build":
-		return evaluateLegacyBuild(p, parsed.Query())
+	case method == http.MethodPost && imageTagPattern.MatchString(route):
+		return true, "", ""
+	case method == http.MethodPost && imagePushPattern.MatchString(route):
+		matches := imagePushPattern.FindStringSubmatch(route)
+		imageName, err := url.PathUnescape(matches[1])
+		if err != nil || imageName == "" {
+			return false, "invalid_push_target", "aspis: invalid image push target"
+		}
+		return evaluateImagePush(p, imageName)
+	case method == http.MethodDelete && imageDeletePattern.MatchString(route):
+		return true, "", ""
+
+	// BuildKit and legacy build.
 	case method == http.MethodPost && route == "/session":
 		return evaluateBuildSession(p, req.RequestHeaders)
+	case method == http.MethodPost && route == "/grpc":
+		return true, "", ""
+	case method == http.MethodPost && route == "/build":
+		return evaluateLegacyBuild(p, parsed.Query())
+	case method == http.MethodPost && route == "/build/prune":
+		return true, "", ""
+
+	// Networks (bridge/null only; host/macvlan/ipvlan/overlay denied).
+	case method == http.MethodGet && (route == "/networks" || networkIDPattern.MatchString(route)):
+		return true, "", ""
+	case method == http.MethodPost && route == "/networks/create":
+		return evaluateNetworkCreate(req.RequestBody)
+	case method == http.MethodPost && (route == "/networks/prune" || networkPostAction.MatchString(route)):
+		return true, "", ""
+	case method == http.MethodDelete && networkIDPattern.MatchString(route):
+		return true, "", ""
+
+	// Volumes (local driver with empty DriverOpts only; blocks named-volume bind escapes).
+	case method == http.MethodGet && (route == "/volumes" || volumeNamePattern.MatchString(route)):
+		return true, "", ""
+	case method == http.MethodPost && route == "/volumes/create":
+		return evaluateVolumeCreate(req.RequestBody)
+	case method == http.MethodPost && route == "/volumes/prune":
+		return true, "", ""
+	case method == http.MethodDelete && volumeNamePattern.MatchString(route):
+		return true, "", ""
+
+	// Fail closed: reject plugins, swarm, services, secrets, configs, container commit/update, and unknown routes.
 	default:
+		return false, "route_denied", fmt.Sprintf("aspis: Docker API route %s %s is not permitted by policy", method, route)
+	}
+}
+
+func evaluateVolumeCreate(body []byte) (bool, string, string) {
+	if len(strings.TrimSpace(string(body))) == 0 {
 		return true, "", ""
 	}
+	var cfg volumeCreateRequest
+	if err := json.Unmarshal(body, &cfg); err != nil {
+		return false, "invalid_request_body", "aspis: could not parse volume create payload"
+	}
+	driver := strings.ToLower(strings.TrimSpace(cfg.Driver))
+	if driver != "" && driver != "local" {
+		return false, "disallowed_volume_driver", fmt.Sprintf("aspis: volume driver %q is prohibited; only local volumes are permitted", cfg.Driver)
+	}
+	if len(cfg.DriverOpts) > 0 {
+		return false, "disallowed_volume_opts", "aspis: custom volume DriverOpts (such as bind/device mounts) are prohibited"
+	}
+	return true, "", ""
+}
+
+func evaluateNetworkCreate(body []byte) (bool, string, string) {
+	var cfg networkCreateRequest
+	if err := json.Unmarshal(body, &cfg); err != nil {
+		return false, "invalid_request_body", "aspis: could not parse network create payload"
+	}
+	driver := strings.ToLower(strings.TrimSpace(cfg.Driver))
+	if driver != "" && driver != "bridge" && driver != "null" {
+		return false, "disallowed_network_driver", fmt.Sprintf("aspis: network driver %q is prohibited", cfg.Driver)
+	}
+	return true, "", ""
 }
 
 func evaluateContainerCreate(p Policy, body []byte) (bool, string, string) {
@@ -307,8 +439,12 @@ func evaluateContainerCreate(p Policy, body []byte) (bool, string, string) {
 		}
 		mtype := strings.ToLower(strings.TrimSpace(m.Type))
 		switch mtype {
-		case "volume", "tmpfs":
+		case "tmpfs":
 			continue
+		case "volume":
+			if ok, reason, msg := validateInlineVolumeOptions(m); !ok {
+				return false, reason, msg
+			}
 		case "bind", "":
 			if ok, reason, msg := validateBindSource(p, m.Source); !ok {
 				return false, reason, msg
@@ -326,6 +462,24 @@ func evaluateContainerCreate(p Policy, body []byte) (bool, string, string) {
 		return false, reason, msg
 	}
 
+	return true, "", ""
+}
+
+func validateInlineVolumeOptions(m mountSpec) (bool, string, string) {
+	if m.Source != "" && !validVolumeNamePattern.MatchString(m.Source) {
+		return false, "disallowed_mount", "aspis: invalid named volume identifier"
+	}
+	if m.VolumeOptions == nil || m.VolumeOptions.DriverConfig == nil {
+		return true, "", ""
+	}
+	dc := m.VolumeOptions.DriverConfig
+	driver := strings.ToLower(strings.TrimSpace(dc.Name))
+	if driver != "" && driver != "local" {
+		return false, "disallowed_volume_driver", fmt.Sprintf("aspis: inline volume driver %q is prohibited", dc.Name)
+	}
+	if len(dc.Options) > 0 {
+		return false, "disallowed_volume_opts", "aspis: inline volume driver options are prohibited"
+	}
 	return true, "", ""
 }
 
@@ -427,11 +581,39 @@ func validateBindSpec(p Policy, spec string) (bool, string, string) {
 		return false, "disallowed_mount", "aspis: invalid bind mount specification"
 	}
 	source := parts[0]
-	// Named Docker volumes do not start with '/', '.', or '~'.
-	if !strings.HasPrefix(source, "/") && !strings.HasPrefix(source, ".") && !strings.HasPrefix(source, "~") {
+	// Plain named Docker volumes contain no path separators and match strict volume naming.
+	if validVolumeNamePattern.MatchString(source) {
 		return true, "", ""
 	}
 	return validateBindSource(p, source)
+}
+
+func checkDeniedMountSubpaths(p Policy, root, candidate string) (bool, string, string) {
+	if strings.Contains(strings.ToLower(candidate), "docker.sock") {
+		return false, "docker_socket_mount", "aspis: mounting docker.sock is prohibited"
+	}
+	rel := strings.TrimPrefix(candidate, root)
+	rel = strings.TrimPrefix(rel, "/")
+	lowClean := strings.ToLower(candidate)
+	lowRel := strings.ToLower(rel)
+	segments := strings.Split(lowClean, "/")
+	for _, denied := range p.DeniedMountSubpaths {
+		if denied == "" {
+			continue
+		}
+		if strings.Contains(denied, "/") {
+			if lowRel == denied || strings.HasPrefix(lowRel, denied+"/") || strings.Contains(lowClean, "/"+denied+"/") || strings.HasSuffix(lowClean, "/"+denied) {
+				return false, "sensitive_mount_denied", fmt.Sprintf("aspis: mounting sensitive path %q is prohibited", denied)
+			}
+			continue
+		}
+		for _, seg := range segments {
+			if seg == denied {
+				return false, "sensitive_mount_denied", fmt.Sprintf("aspis: mounting sensitive path %q is prohibited", denied)
+			}
+		}
+	}
+	return true, "", ""
 }
 
 func validateBindSource(p Policy, source string) (bool, string, string) {
@@ -458,25 +640,61 @@ func validateBindSource(p Policy, source string) (bool, string, string) {
 		return false, "disallowed_mount", fmt.Sprintf("aspis: host mounts are restricted to %s", root)
 	}
 
+	if ok, reason, msg := checkDeniedMountSubpaths(p, root, clean); !ok {
+		return false, reason, msg
+	}
+
+	// Verify on the real guest filesystem that neither the workspace root nor any
+	// component of the bind mount path is a symlink escaping into the Linux guest.
+	return verifyGuestPathNoSymlinkEscape(p, root, clean)
+}
+
+func verifyGuestPathNoSymlinkEscape(p Policy, root, clean string) (bool, string, string) {
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		return false, "workspace_unavailable", "aspis: configured workspace root is unavailable in guest"
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return false, "symlink_mount_denied", "aspis: workspace root must be a real directory, not a symlink"
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false, "workspace_unavailable", "aspis: could not resolve workspace root"
+	}
+	realRoot = strings.TrimRight(filepath.Clean(realRoot), string(os.PathSeparator))
+
 	rel := strings.TrimPrefix(clean, root)
 	rel = strings.TrimPrefix(rel, "/")
-	lowClean := strings.ToLower(clean)
-	lowRel := strings.ToLower(rel)
-	segments := strings.Split(lowClean, "/")
-	for _, denied := range p.DeniedMountSubpaths {
-		if denied == "" {
-			continue
-		}
-		if strings.Contains(denied, "/") {
-			if lowRel == denied || strings.HasPrefix(lowRel, denied+"/") || strings.Contains(lowClean, "/"+denied+"/") || strings.HasSuffix(lowClean, "/"+denied) {
-				return false, "sensitive_mount_denied", fmt.Sprintf("aspis: mounting sensitive path %q is prohibited", denied)
+	cur := root
+	exists := true
+	if rel != "" {
+		for _, seg := range strings.Split(rel, "/") {
+			cur = filepath.Join(cur, seg)
+			info, lstatErr := os.Lstat(cur)
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				exists = false
+				break
 			}
-			continue
-		}
-		for _, seg := range segments {
-			if seg == denied {
-				return false, "sensitive_mount_denied", fmt.Sprintf("aspis: mounting sensitive path %q is prohibited", denied)
+			if lstatErr != nil {
+				return false, "disallowed_mount", "aspis: could not inspect bind mount path"
 			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return false, "symlink_mount_denied", "aspis: symlinks in bind mount paths are prohibited"
+			}
+		}
+	}
+
+	if exists {
+		resolved, err := filepath.EvalSymlinks(clean)
+		if err != nil {
+			return false, "symlink_mount_denied", "aspis: could not safely resolve bind mount target"
+		}
+		resolved = filepath.Clean(resolved)
+		if resolved != realRoot && !strings.HasPrefix(resolved, realRoot+string(os.PathSeparator)) {
+			return false, "symlink_mount_denied", "aspis: bind mount resolves outside the approved workspace"
+		}
+		if ok, reason, msg := checkDeniedMountSubpaths(p, realRoot, filepath.ToSlash(resolved)); !ok {
+			return false, reason, msg
 		}
 	}
 	return true, "", ""
@@ -514,9 +732,6 @@ func validateContainerImage(p Policy, rawImage string) (bool, string, string) {
 		return true, "", ""
 	}
 	if !hasExplicitRegistry(image) {
-		// Locally built images (e.g. myapp:dev from docker build / compose up --build)
-		// have no registry prefix. Remote pulls are already gated on /images/create
-		// and BuildKit FROM pulls are gated by the daemon-only CONNECT proxy.
 		return true, "", ""
 	}
 	normalized := normalizeImageReference(image)
@@ -643,9 +858,11 @@ func shouldAuditAllow(method, route string) bool {
 	return route == "/containers/create" ||
 		route == "/images/create" ||
 		route == "/images/load" ||
+		route == "/volumes/create" ||
+		route == "/networks/create" ||
 		route == "/build" ||
 		route == "/session" ||
-		pushRoutePattern.MatchString(route)
+		imagePushPattern.MatchString(route)
 }
 
 func writeAuthZ(w http.ResponseWriter, resp authZResponse) {

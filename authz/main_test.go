@@ -5,10 +5,20 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
-func testPolicy() Policy {
+func testPolicy(t *testing.T) (Policy, string) {
+	t.Helper()
+	ws := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(filepath.Join(ws, "myservice"), 0o755); err != nil {
+		t.Fatalf("mkdir workspace failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "shared"), 0o755); err != nil {
+		t.Fatalf("mkdir shared failed: %v", err)
+	}
 	return Policy{
 		Version:               1,
 		AllowedPullRegistries: []string{"123456789012.dkr.ecr.eu-west-1.amazonaws.com"},
@@ -17,11 +27,11 @@ func testPolicy() Policy {
 			"123456789012.dkr.ecr.eu-west-1.amazonaws.com",
 			"prod-eu-west-1-starport-layer-bucket.s3.eu-west-1.amazonaws.com",
 		},
-		AllowedWorkspaceRoot: "/Users/alice/workspace",
+		AllowedWorkspaceRoot: ws,
 		DeniedMountSubpaths:  []string{".aws", ".ssh", ".kube", ".docker"},
 		DeniedEnvPatterns:    []string{"AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GITHUB_TOKEN", "PROD_*"},
 		AllowImageLoad:       false,
-	}
+	}, ws
 }
 
 func makeCreateReq(t *testing.T, payload any) authZRequest {
@@ -38,20 +48,22 @@ func makeCreateReq(t *testing.T, payload any) authZRequest {
 }
 
 func TestDeveloperWorkflowsAllowed(t *testing.T) {
-	eng := NewEngine(testPolicy(), NewAuditor(&bytes.Buffer{}))
+	p, ws := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
 
-	// Normal container with approved private ECR image, workspace mount, named volume, bridge network.
+	// Normal container with approved private ECR image, real workspace mount, named volume, bridge network.
 	allow, reason, msg := eng.Evaluate(makeCreateReq(t, map[string]any{
 		"Image": "123456789012.dkr.ecr.eu-west-1.amazonaws.com/base/node:22",
 		"Env":   []string{"NODE_ENV=development", "LOG_LEVEL=debug"},
 		"HostConfig": map[string]any{
 			"NetworkMode": "myproject_default",
 			"Binds": []string{
-				"/Users/alice/workspace/myservice:/app:rw",
+				filepath.Join(ws, "myservice") + ":/app:rw",
+				filepath.Join(ws, "myservice", "new-subdir") + ":/data:rw",
 				"pgdata:/var/lib/postgresql/data",
 			},
 			"Mounts": []map[string]any{
-				{"Type": "bind", "Source": "/Users/alice/workspace/shared", "Target": "/shared"},
+				{"Type": "bind", "Source": filepath.Join(ws, "shared"), "Target": "/shared"},
 				{"Type": "volume", "Source": "redis_cache", "Target": "/data"},
 				{"Type": "tmpfs", "Target": "/tmp"},
 			},
@@ -72,6 +84,32 @@ func TestDeveloperWorkflowsAllowed(t *testing.T) {
 		t.Fatalf("expected locally built image allowed, got deny (%s): %s", reason, msg)
 	}
 
+	// Standard lifecycle, Compose, exec, archive, network, and local volume routes.
+	allowedCalls := []authZRequest{
+		{RequestMethod: http.MethodHead, RequestURI: "/_ping"},
+		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/version"},
+		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/containers/json"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123/start"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123/stop"},
+		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/containers/abc123/logs?stdout=1"},
+		{RequestMethod: http.MethodPut, RequestURI: "/v1.47/containers/abc123/archive?path=/tmp"},
+		{RequestMethod: http.MethodDelete, RequestURI: "/v1.47/containers/abc123"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/exec/exec1/start"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/auth"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/grpc"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/session"},
+		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/images/123456789012.dkr.ecr.eu-west-1.amazonaws.com/team/app:v1/json"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/images/create?fromImage=123456789012.dkr.ecr.eu-west-1.amazonaws.com/base/alpine&tag=3.21"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/networks/create", RequestBody: []byte(`{"Name":"proj_net","Driver":"bridge"}`)},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/volumes/create", RequestBody: []byte(`{"Name":"pgdata","Driver":"local"}`)},
+	}
+	for _, call := range allowedCalls {
+		allow, reason, msg := eng.Evaluate(call)
+		if !allow {
+			t.Fatalf("expected %s %s allowed, got deny (%s): %s", call.RequestMethod, call.RequestURI, reason, msg)
+		}
+	}
+
 	// Normal docker exec.
 	execBody, _ := json.Marshal(map[string]any{"Cmd": []string{"sh"}, "Env": []string{"TERM=xterm"}})
 	allow, reason, msg = eng.Evaluate(authZRequest{
@@ -82,30 +120,11 @@ func TestDeveloperWorkflowsAllowed(t *testing.T) {
 	if !allow {
 		t.Fatalf("expected normal docker exec allowed, got deny (%s): %s", reason, msg)
 	}
-
-	// BuildKit gRPC and session routes.
-	for _, route := range []string{"/v1.47/grpc", "/v1.47/session"} {
-		allow, reason, _ = eng.Evaluate(authZRequest{
-			RequestMethod: http.MethodPost,
-			RequestURI:    route,
-		})
-		if !allow {
-			t.Fatalf("expected %s allowed, got deny (%s)", route, reason)
-		}
-	}
-
-	// Approved private ECR pull.
-	allow, reason, msg = eng.Evaluate(authZRequest{
-		RequestMethod: http.MethodPost,
-		RequestURI:    "/v1.47/images/create?fromImage=123456789012.dkr.ecr.eu-west-1.amazonaws.com/base/alpine&tag=3.21",
-	})
-	if !allow {
-		t.Fatalf("expected approved ECR pull allowed, got deny (%s): %s", reason, msg)
-	}
 }
 
 func TestRuntimeEscapeControlsDenied(t *testing.T) {
-	eng := NewEngine(testPolicy(), NewAuditor(&bytes.Buffer{}))
+	p, ws := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
 
 	cases := []struct {
 		name       string
@@ -123,11 +142,11 @@ func TestRuntimeEscapeControlsDenied(t *testing.T) {
 		{"cap add", map[string]any{"CapAdd": []string{"SYS_ADMIN"}}, "disallowed_capability"},
 		{"seccomp unconfined", map[string]any{"SecurityOpt": []string{"seccomp=unconfined"}}, "disallowed_security_opt"},
 		{"docker.sock bind", map[string]any{"Binds": []string{"/var/run/docker.sock:/var/run/docker.sock"}}, "docker_socket_mount"},
-		{"home mount", map[string]any{"Binds": []string{"/Users/alice:/host"}}, "disallowed_mount"},
-		{"aws mount", map[string]any{"Binds": []string{"/Users/alice/.aws:/root/.aws"}}, "disallowed_mount"},
-		{"traversal mount", map[string]any{"Binds": []string{"/Users/alice/workspace/../.ssh:/root/.ssh"}}, "disallowed_mount"},
-		{"nested sensitive mount", map[string]any{"Binds": []string{"/Users/alice/workspace/project/.AWS:/creds"}}, "sensitive_mount_denied"},
-		{"structured home mount", map[string]any{"Mounts": []map[string]any{{"Type": "bind", "Source": "/Users/alice/.kube", "Target": "/kube"}}}, "disallowed_mount"},
+		{"home mount", map[string]any{"Binds": []string{filepath.Dir(ws) + ":/host"}}, "disallowed_mount"},
+		{"aws mount", map[string]any{"Binds": []string{filepath.Join(filepath.Dir(ws), ".aws") + ":/root/.aws"}}, "disallowed_mount"},
+		{"traversal mount", map[string]any{"Binds": []string{ws + "/../.ssh:/root/.ssh"}}, "disallowed_mount"},
+		{"nested sensitive mount", map[string]any{"Binds": []string{filepath.Join(ws, "myservice", ".AWS") + ":/creds"}}, "sensitive_mount_denied"},
+		{"structured home mount", map[string]any{"Mounts": []map[string]any{{"Type": "bind", "Source": "/etc", "Target": "/host-etc"}}}, "disallowed_mount"},
 	}
 
 	for _, tc := range cases {
@@ -146,8 +165,167 @@ func TestRuntimeEscapeControlsDenied(t *testing.T) {
 	}
 }
 
+func TestNamedVolumeBindEscapeDenied(t *testing.T) {
+	p, _ := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
+
+	// docker volume create --opt type=none --opt o=bind --opt device=/
+	allow, reason, _ := eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/volumes/create",
+		RequestBody:   []byte(`{"Name":"evil_bind","Driver":"local","DriverOpts":{"type":"none","o":"bind","device":"/"}}`),
+	})
+	if allow || reason != "disallowed_volume_opts" {
+		t.Fatalf("expected disallowed_volume_opts, got allow=%v reason=%q", allow, reason)
+	}
+
+	// Custom volume driver.
+	allow, reason, _ = eng.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/volumes/create",
+		RequestBody:   []byte(`{"Name":"evil_nfs","Driver":"vieux/sshfs"}`),
+	})
+	if allow || reason != "disallowed_volume_driver" {
+		t.Fatalf("expected disallowed_volume_driver, got allow=%v reason=%q", allow, reason)
+	}
+
+	// Inline VolumeOptions bind escape on POST /containers/create.
+	allow, reason, _ = eng.Evaluate(makeCreateReq(t, map[string]any{
+		"Image": "myapp:dev",
+		"HostConfig": map[string]any{
+			"Mounts": []map[string]any{
+				{
+					"Type":   "volume",
+					"Source": "inline_evil",
+					"Target": "/host",
+					"VolumeOptions": map[string]any{
+						"DriverConfig": map[string]any{
+							"Name":    "local",
+							"Options": map[string]string{"type": "none", "o": "bind", "device": "/etc"},
+						},
+					},
+				},
+			},
+		},
+	}))
+	if allow || reason != "disallowed_volume_opts" {
+		t.Fatalf("expected inline disallowed_volume_opts, got allow=%v reason=%q", allow, reason)
+	}
+
+	// Inline custom volume driver on POST /containers/create.
+	allow, reason, _ = eng.Evaluate(makeCreateReq(t, map[string]any{
+		"Image": "myapp:dev",
+		"HostConfig": map[string]any{
+			"Mounts": []map[string]any{
+				{
+					"Type":   "volume",
+					"Source": "inline_driver",
+					"Target": "/host",
+					"VolumeOptions": map[string]any{
+						"DriverConfig": map[string]any{"Name": "nfs"},
+					},
+				},
+			},
+		},
+	}))
+	if allow || reason != "disallowed_volume_driver" {
+		t.Fatalf("expected inline disallowed_volume_driver, got allow=%v reason=%q", allow, reason)
+	}
+}
+
+func TestSymlinkEscapeIntoGuestDenied(t *testing.T) {
+	p, ws := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
+
+	// Create symlinks inside ~/workspace targeting outside directories and dangling targets.
+	escapeEtc := filepath.Join(ws, "escape-etc")
+	if err := os.Symlink("/etc", escapeEtc); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+	escapeDangling := filepath.Join(ws, "escape-dangling")
+	if err := os.Symlink("/nonexistent/guest/secret", escapeDangling); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+	escapeParent := filepath.Join(ws, "myservice", "linkdir")
+	if err := os.Symlink("/tmp", escapeParent); err != nil {
+		t.Fatalf("symlink failed: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		source string
+	}{
+		{"direct symlink to /etc", escapeEtc},
+		{"dangling symlink", escapeDangling},
+		{"symlink ancestor directory", filepath.Join(escapeParent, "child")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allow, reason, _ := eng.Evaluate(makeCreateReq(t, map[string]any{
+				"Image":      "myapp:dev",
+				"HostConfig": map[string]any{"Binds": []string{tc.source + ":/mnt"}},
+			}))
+			if allow || reason != "symlink_mount_denied" {
+				t.Fatalf("expected symlink_mount_denied for %s, got allow=%v reason=%q", tc.name, allow, reason)
+			}
+		})
+	}
+
+	// Symlinked workspace root itself must fail closed.
+	symlinkRoot := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(ws, symlinkRoot); err != nil {
+		t.Fatalf("symlink root failed: %v", err)
+	}
+	p.AllowedWorkspaceRoot = symlinkRoot
+	eng.UpdatePolicy(p)
+	allow, reason, _ := eng.Evaluate(makeCreateReq(t, map[string]any{
+		"Image":      "myapp:dev",
+		"HostConfig": map[string]any{"Binds": []string{symlinkRoot + ":/mnt"}},
+	}))
+	if allow || reason != "symlink_mount_denied" {
+		t.Fatalf("expected symlink_mount_denied for symlinked workspace root, got allow=%v reason=%q", allow, reason)
+	}
+}
+
+func TestFailClosedDefaultDenyRoutes(t *testing.T) {
+	p, _ := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
+
+	deniedRoutes := []authZRequest{
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/plugins/pull?remote=evil/plugin"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/plugins/evil/enable"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/swarm/init"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/services/create"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/secrets/create"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/configs/create"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123/commit"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123/update"},
+		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/images/get?names=myapp"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/future/unknown-endpoint"},
+	}
+	for _, req := range deniedRoutes {
+		allow, reason, _ := eng.Evaluate(req)
+		if allow || reason != "route_denied" {
+			t.Fatalf("expected route_denied for %s %s, got allow=%v reason=%q", req.RequestMethod, req.RequestURI, allow, reason)
+		}
+	}
+
+	// Disallowed network drivers (host, macvlan, ipvlan).
+	for _, driver := range []string{"host", "macvlan", "ipvlan"} {
+		allow, reason, _ := eng.Evaluate(authZRequest{
+			RequestMethod: http.MethodPost,
+			RequestURI:    "/v1.47/networks/create",
+			RequestBody:   []byte(`{"Name":"badnet","Driver":"` + driver + `"}`),
+		})
+		if allow || reason != "disallowed_network_driver" {
+			t.Fatalf("expected disallowed_network_driver for %s, got allow=%v reason=%q", driver, allow, reason)
+		}
+	}
+}
+
 func TestCredentialsAndExecDenied(t *testing.T) {
-	eng := NewEngine(testPolicy(), NewAuditor(&bytes.Buffer{}))
+	p, _ := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
 
 	allow, reason, _ := eng.Evaluate(makeCreateReq(t, map[string]any{
 		"Image": "myapp:dev",
@@ -187,7 +365,8 @@ func TestCredentialsAndExecDenied(t *testing.T) {
 }
 
 func TestRegistryPullAndPushControls(t *testing.T) {
-	eng := NewEngine(testPolicy(), NewAuditor(&bytes.Buffer{}))
+	p, _ := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
 
 	deniedPulls := []string{
 		"/v1.47/images/create?fromImage=alpine&tag=latest",
@@ -226,7 +405,6 @@ func TestRegistryPullAndPushControls(t *testing.T) {
 	}
 
 	// Even when private push prefix is configured, Docker Hub stays denied.
-	p := testPolicy()
 	p.AllowedPushRegistries = []string{"123456789012.dkr.ecr.eu-west-1.amazonaws.com/dev"}
 	eng.UpdatePolicy(p)
 
@@ -249,7 +427,8 @@ func TestRegistryPullAndPushControls(t *testing.T) {
 
 func TestDaemonProxyAllowAndDeny(t *testing.T) {
 	var auditBuf bytes.Buffer
-	eng := NewEngine(testPolicy(), NewAuditor(&auditBuf))
+	p, _ := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&auditBuf))
 	handler := eng.daemonProxyHandler()
 
 	// Unapproved host -> 403.
@@ -280,7 +459,8 @@ func TestDaemonProxyAllowAndDeny(t *testing.T) {
 }
 
 func TestBuildHardeningControls(t *testing.T) {
-	eng := NewEngine(testPolicy(), NewAuditor(&bytes.Buffer{}))
+	p, _ := testPolicy(t)
+	eng := NewEngine(p, NewAuditor(&bytes.Buffer{}))
 
 	// Normal BuildKit session (filesync + registry auth) is allowed.
 	allow, reason, msg := eng.Evaluate(authZRequest{
@@ -328,7 +508,6 @@ func TestBuildHardeningControls(t *testing.T) {
 	}
 
 	// When legacy builder is explicitly enabled, unsafe flags and secret build args stay blocked.
-	p := testPolicy()
 	p.AllowLegacyBuild = true
 	p.AllowBuildSecrets = true
 	eng.UpdatePolicy(p)

@@ -78,7 +78,7 @@ fi
 
 colima start aspis --template=false --activate=false --ssh-config=false --ssh-agent=false
 
-# Install checksum-pinned Sysbox CE on first VM boot (prefer pre-staged local .deb).
+# Install checksum-pinned Sysbox CE and nftables on first VM boot (prefer pre-staged local .deb).
 if [ ! -f "$profile_dir/aspis-runtime-ready" ]; then
     if [ -f "$prestaged_sysbox" ] && [ ! -L "$prestaged_sysbox" ]; then
         deb_source=$prestaged_sysbox
@@ -91,19 +91,28 @@ if [ ! -f "$profile_dir/aspis-runtime-ready" ]; then
     printf '%s  %s\n' "$sysbox_sha256" "$deb_source" | /usr/bin/shasum -a 256 -c -
     guest sh -c 'cat > "/tmp/$1"' sh "$sysbox_deb" < "$deb_source"
     guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -q update
-    guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -qy install "/tmp/$sysbox_deb"
+    guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -qy install nftables "/tmp/$sysbox_deb"
     guest rm -f "/tmp/$sysbox_deb"
 
     write_colima_config true
     : > "$profile_dir/aspis-runtime-ready"
 fi
 
-# Install or update the static Go aspis-authz plugin binary and forced policy inside the VM.
-guest sudo install -d -m 0700 -o root -g root /etc/aspis /run/docker/plugins
-guest sudo sh -c 'cat > /usr/local/bin/aspis-authz.new && chmod 0755 /usr/local/bin/aspis-authz.new && mv /usr/local/bin/aspis-authz.new /usr/local/bin/aspis-authz' < "$authz_bin"
-guest sudo sh -c 'cat > /etc/aspis/policy.json.new && chmod 0600 /etc/aspis/policy.json.new && mv /etc/aspis/policy.json.new /etc/aspis/policy.json' < "$policy_json"
+# Create dedicated unprivileged guest account for aspis-authz so nftables can distinguish
+# daemon-proxy registry pulls from containers and BuildKit RUN steps.
+guest sudo sh -eu -c '
+if ! id -u aspis-authz > /dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin aspis-authz
+fi
+install -d -m 0750 -o root -g aspis-authz /etc/aspis
+install -d -m 0750 -o aspis-authz -g root /run/docker/plugins
+'
 
-# Install systemd unit for aspis-authz (starts before docker.service).
+# Install or update the static Go aspis-authz plugin binary and forced policy inside the VM.
+guest sudo sh -c 'cat > /usr/local/bin/aspis-authz.new && chown root:root /usr/local/bin/aspis-authz.new && chmod 0755 /usr/local/bin/aspis-authz.new && mv /usr/local/bin/aspis-authz.new /usr/local/bin/aspis-authz' < "$authz_bin"
+guest sudo sh -c 'cat > /etc/aspis/policy.json.new && chown root:aspis-authz /etc/aspis/policy.json.new && chmod 0640 /etc/aspis/policy.json.new && mv /etc/aspis/policy.json.new /etc/aspis/policy.json' < "$policy_json"
+
+# Install systemd unit for aspis-authz (starts before docker.service under unprivileged account).
 guest sudo tee /etc/systemd/system/aspis-authz.service > /dev/null <<'UNIT'
 [Unit]
 Description=Aspis Docker Engine Authorization Plugin
@@ -112,9 +121,14 @@ After=local-fs.target network-online.target
 
 [Service]
 Type=simple
+User=aspis-authz
+Group=aspis-authz
 ExecStart=/usr/local/bin/aspis-authz -policy /etc/aspis/policy.json -socket /run/docker/plugins/aspis-authz.sock -proxy-addr 127.0.0.1:3128
 Restart=always
 RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/docker/plugins
 StandardOutput=journal
 StandardError=journal
 
@@ -122,13 +136,92 @@ StandardError=journal
 WantedBy=multi-user.target
 UNIT
 
-# Wire docker.service to aspis-authz's loopback HTTPS CONNECT proxy so BuildKit FROM pulls
+# Install guest nftables egress guard blocking containers and guest workloads (including
+# BuildKit RUN steps) from reaching Mac localhost (host gateway), link-local/metadata,
+# and private Mac/corporate LAN ranges, while keeping container bridge networking and
+# public internet access working.
+guest sudo sh -eu -c '
+if ! command -v nft > /dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -qy install nftables
+fi
+authz_uid=$(id -u aspis-authz)
+host_gateway=$(ip -4 route show default | awk "\$2 == \"via\" {print \$3; exit}")
+[ -n "$host_gateway" ]
+resolver_file=/etc/resolv.conf
+if [ -r /run/systemd/resolve/resolv.conf ]; then
+    resolver_file=/run/systemd/resolve/resolv.conf
+fi
+resolver=$(awk "\$1 == \"nameserver\" && \$2 ~ /^[0-9.]+$/ && \$2 !~ /^127\./ {print \$2; exit}" "$resolver_file")
+[ -n "$resolver" ] || resolver="$host_gateway"
+if [ "$resolver" = "$host_gateway" ]; then
+    dns_rule="meta l4proto { udp, tcp } ip daddr $host_gateway th dport 53 accept"
+else
+    dns_rule="meta l4proto { udp, tcp } ip daddr { $host_gateway, $resolver } th dport 53 accept"
+fi
+
+cat > /etc/aspis/egress-guard.nft <<RULES
+table inet aspis_egress_guard {
+    chain output {
+        type filter hook output priority -10; policy accept;
+        oifname "lo" accept
+        oifname "docker0" accept
+        oifname "br-*" accept
+        ct state established,related accept
+        $dns_rule
+        ip daddr $host_gateway limit rate 4/second log prefix "aspis-egress-deny-hostgw "
+        ip daddr $host_gateway counter reject
+        ip daddr 169.254.0.0/16 counter reject
+        ip6 daddr fe80::/10 counter reject
+        meta skuid $authz_uid tcp dport 443 accept
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } limit rate 4/second log prefix "aspis-egress-deny-lan "
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } counter reject
+        ip6 daddr fc00::/7 counter reject
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        ct state established,related accept
+        iifname "docker0" oifname "docker0" accept
+        iifname "docker0" oifname "br-*" accept
+        iifname "br-*" oifname "docker0" accept
+        iifname "br-*" oifname "br-*" accept
+        $dns_rule
+        ip daddr $host_gateway limit rate 4/second log prefix "aspis-ctr-deny-hostgw "
+        ip daddr $host_gateway counter reject
+        ip daddr { 127.0.0.0/8, 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } limit rate 4/second log prefix "aspis-ctr-deny-lan "
+        ip daddr { 127.0.0.0/8, 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } counter reject
+        ip6 daddr { ::1/128, fe80::/10, fc00::/7 } counter reject
+    }
+}
+RULES
+
+nft -c -f /etc/aspis/egress-guard.nft
+
+cat > /etc/systemd/system/aspis-egress-guard.service <<UNIT
+[Unit]
+Description=Aspis Guest Egress Guard (Blocks Mac Localhost and LAN Access)
+Before=docker.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/aspis/egress-guard.nft
+ExecReload=/bin/sh -ec "{ printf \"%s\\n\" \"delete table inet aspis_egress_guard\"; cat /etc/aspis/egress-guard.nft; } | /usr/sbin/nft -f -"
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+'
+
+# Wire docker.service to aspis-authz loopback HTTPS CONNECT proxy so BuildKit FROM pulls
 # obey DaemonProxyHosts without affecting container networking.
 guest sudo mkdir -p /etc/systemd/system/docker.service.d
 guest sudo tee /etc/systemd/system/docker.service.d/aspis-authz.conf > /dev/null <<'DROPIN'
 [Unit]
-Requires=aspis-authz.service
-After=aspis-authz.service
+Requires=aspis-authz.service aspis-egress-guard.service
+After=aspis-authz.service aspis-egress-guard.service
 
 [Service]
 Environment="HTTP_PROXY=http://127.0.0.1:3128"
@@ -159,15 +252,22 @@ cat > /etc/docker/daemon.json <<JSON
 }
 JSON
 systemctl daemon-reload
-systemctl enable --now aspis-authz.service
+systemctl enable aspis-egress-guard.service aspis-authz.service
+if nft list table inet aspis_egress_guard > /dev/null 2>&1; then
+    systemctl reload aspis-egress-guard.service
+else
+    systemctl start aspis-egress-guard.service
+fi
 systemctl restart aspis-authz.service
 systemctl restart docker.service
 '
 
-# Verify guest runtime, AuthZ, BuildKit proxy, and workspace isolation invariants.
+# Verify guest runtime, AuthZ, BuildKit proxy, nftables guard, and workspace isolation invariants.
 guest systemctl is-active --quiet sysbox
+guest systemctl is-active --quiet aspis-egress-guard
 guest systemctl is-active --quiet aspis-authz
 guest systemctl is-active --quiet docker
+guest sudo nft list table inet aspis_egress_guard > /dev/null
 [ "$(guest docker info --format '{{.DefaultRuntime}}')" = 'sysbox-runc' ]
 guest docker info --format '{{json .Plugins.Authorization}}' | grep -q 'aspis-authz'
 [ "$(guest docker info --format '{{.HTTPProxy}} {{.HTTPSProxy}}')" = 'http://127.0.0.1:3128 http://127.0.0.1:3128' ]

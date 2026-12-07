@@ -32,13 +32,15 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 - **Admin-owned LaunchDaemon (`_aspis`)**: Colima runs under an unprivileged, non-admin service account (`_aspis`) managed by `/Library/LaunchDaemons/org.example.colima.aspis.plist`. State, SSH keys, and `colima.yaml` live in `0700` `_aspis`-owned storage (`/private/var/db/aspis`), preventing developers from running `colima ssh` or altering profiles.
 - **Forced MDM policy**: `policy-reader.swift` reads `AspisPolicy` strictly via `CFPreferencesAppValueIsForced`. If policy is withdrawn or invalid, the supervisor closes the socket and stops the VM.
 - **Scoped workspace mount only**: `$HOME` is never mounted into the VM. Only a validated workspace directory (default `~/workspace`) is shared via `virtiofs`, with `forwardAgent: false` and `sshConfig: false`.
-- **Sysbox CE + AuthZ guardrails**: Sysbox CE (`sysbox-runc`) is enforced as the default runtime. Inside the VM, `aspis-authz` hard-blocks:
+- **Sysbox CE + Fail-Closed AuthZ guardrails**: Sysbox CE (`sysbox-runc`) is enforced as the default runtime. Inside the VM, `aspis-authz` runs under an unprivileged `aspis-authz` account using a **default-deny Docker Engine API route allowlist** (blocking `/plugins/*`, `/swarm/*`, `/services/*`, `/secrets/*`, `/configs/*`, `/containers/*/commit`, `/containers/*/update`, and unknown routes) and hard-blocks:
   - `--privileged` containers and privileged `docker exec`
   - Alternate runtimes (`--runtime=runc` or any runtime other than `sysbox-runc`)
-  - Host namespaces (`--pid=host`, `--ipc=host`, `--uts=host`, `--net=host`, `--userns=host`, `--cgroupns=host`)
+  - Host namespaces (`--pid=host`, `--ipc=host`, `--uts=host`, `--net=host`, `--userns=host`, `--cgroupns=host`) and non-bridge network drivers (`host`, `macvlan`, `ipvlan`, `overlay`)
   - Host devices (`Devices`, `DeviceRequests`, `DeviceCgroupRules`)
   - Added Linux capabilities (`CapAdd`) and unconfined `SecurityOpt` overrides
-  - Mounting `docker.sock` or any host path outside the configured workspace root
+  - Mounting `docker.sock`, any host path outside the configured workspace root, or any symlink inside `~/workspace` resolving into the Linux guest (`os.Lstat` component walk + `filepath.EvalSymlinks`)
+  - Named-volume bind escapes (`POST /volumes/create` with non-empty `DriverOpts` or non-`local` drivers, and inline `VolumeOptions.DriverConfig` on `Mounts`)
+- **Guest `nftables` Mac localhost & LAN egress guard**: `service/prepare-vm.sh` installs `aspis-egress-guard.service` (priority `-10`, ahead of Docker's filter chains) blocking containers (`forward`) and guest workloads including BuildKit `RUN` steps (`output`) from reaching the Mac host gateway (`localhost` services), link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), and private Mac/corporate LAN subnets (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), while preserving container-to-container bridge networking (`docker0`, `br-*`), DNS, inbound published ports, and `aspis-authz` registry pulls.
 - **BuildKit hardening**:
   - `POST /session` hard-blocks SSH agent forwarding into builds (`moby.sshforward.v1.SSH` / `docker build --ssh`) and blocks host secret streaming (`moby.buildkit.secrets.v1.Secrets` / `docker build --secret`) by default (`AllowBuildSecrets: false`).
   - Legacy non-BuildKit builds (`DOCKER_BUILDKIT=0` / `POST /build`) are disabled by default (`AllowLegacyBuild: false`); when enabled, `aspis-authz` blocks remote URL contexts, `--network=host`, unconfined `SecurityOpt`, and `--build-arg` keys matching `DeniedEnvPatterns`.
