@@ -38,16 +38,15 @@ class SocketRelayTests(unittest.TestCase):
             echo_thread.start()
 
             stop_event = threading.Event()
+            ready_event = threading.Event()
             relay_thread = threading.Thread(
                 target=socket_relay.serve,
-                args=(listen_path, upstream_path, None, stop_event),
+                args=(listen_path, upstream_path, None, stop_event, 128, ready_event),
                 daemon=True,
             )
             relay_thread.start()
 
-            deadline = time.monotonic() + 5.0
-            while not listen_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.assertTrue(ready_event.wait(timeout=5.0))
             self.assertTrue(listen_path.exists())
 
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -87,16 +86,15 @@ class SocketRelayTests(unittest.TestCase):
             threading.Thread(target=hold_first, daemon=True).start()
 
             stop_event = threading.Event()
+            ready_event = threading.Event()
             relay_thread = threading.Thread(
                 target=socket_relay.serve,
-                args=(listen_path, upstream_path, None, stop_event, 1),
+                args=(listen_path, upstream_path, None, stop_event, 1, ready_event),
                 daemon=True,
             )
             relay_thread.start()
 
-            deadline = time.monotonic() + 5.0
-            while not listen_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.assertTrue(ready_event.wait(timeout=5.0))
 
             c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

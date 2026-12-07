@@ -159,7 +159,7 @@ def handle_client(client_sock, upstream_path, authorizer, stop_event, conn_sem=N
             conn_sem.release()
 
 
-def serve(listen_path, upstream_path, socket_gid=None, stop_event=None, max_connections=128):
+def serve(listen_path, upstream_path, socket_gid=None, stop_event=None, max_connections=128, ready_event=None):
     listen = Path(listen_path)
     upstream = Path(upstream_path)
     if stop_event is None:
@@ -191,6 +191,8 @@ def serve(listen_path, upstream_path, socket_gid=None, stop_event=None, max_conn
 
     server.listen(128)
     server.settimeout(0.5)
+    if ready_event is not None:
+        ready_event.set()
     emit_audit("startup", "info", reason="listening")
 
     workers = []
