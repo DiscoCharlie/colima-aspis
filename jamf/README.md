@@ -1,6 +1,6 @@
-# Deploy and Operate Aspis with Jamf Pro and Carbon Black
+# Deploy and Operate Aspis with Jamf Pro and osquery
 
-Jamf Pro distributes the forced `AspisPolicy` configuration profile, signed stock toolchain package, signed service package (including `aspis-policy-reader` and the Linux ARM64 `aspis-authz` binary), and scheduled VM rotation policy. Carbon Black enforces file integrity, blocks unmanaged runtimes, and collects fleet health and inventory via osquery.
+Jamf Pro distributes the forced `AspisPolicy` configuration profile, signed stock toolchain package, signed service package (including `aspis-policy-reader` and the Linux ARM64 `aspis-authz` binary), and scheduled VM rotation policy. Endpoint monitoring (EDR and osquery) provides file-integrity alerting, unmanaged-runtime detection, and fleet health inventory.
 
 ## 1. Configure and Sign the Forced Policy Profile
 
@@ -60,17 +60,17 @@ sh jamf/build-service-pkg.sh /tmp/AspisService.pkg \
    - Installs and bootstraps `/Library/LaunchDaemons/org.example.colima.aspis.plist`.
 4. Point developer Docker clients at the managed socket (e.g., via default context or `DOCKER_HOST=unix:///private/var/db/aspis-gateway/docker.sock`).
 
-## 4. Pair with Endpoint Protection (Carbon Black / EDR)
+## 4. Pair with Endpoint Monitoring (EDR) & Optional Binary Controls
 
-Enforce tamper resistance and prevent runtime bypass alongside the Jamf configuration profile:
+Monitor for tampering and runtime bypass alongside the Jamf configuration profile:
 
-- **File integrity & modification blocking**: Alert and/or block non-Jamf edits to:
+- **File integrity monitoring (EDR)**: Alert SecOps on non-Jamf modifications to:
   - `/Library/Application Support/Aspis/**`
   - `/Library/LaunchDaemons/org.example.colima.aspis.plist`
   - `/private/var/db/aspis/**`
   - `/etc/newsyslog.d/org.example.colima.aspis.conf`
-- **Unmanaged runtime blocking**: Block execution of unmanaged container runtimes (`colima`, `limactl`, `dockerd`, `podman`, Docker Desktop, OrbStack, Rancher Desktop) outside `/Library/Application Support/Aspis/toolchain/bin`.
-- **Policy withdrawal**: If the Jamf configuration profile is removed or corrupted, `aspis-service.py` detects the forced-preference loss within 5 seconds, closes `/private/var/db/aspis-gateway/docker.sock`, stops the VM, and logs an error event.
+- **Unmanaged runtime monitoring & optional blocking**: Configure EDR process monitoring (and the `aspis_unmanaged_runtimes` osquery check) to alert when unmanaged container runtimes (`colima`, `limactl`, `dockerd`, `podman`, Docker Desktop, OrbStack, Rancher Desktop) execute outside `/Library/Application Support/Aspis/toolchain/bin`. For preventive execution blocking, pair with Jamf Restricted Software / Blueprints or Santa.
+- **Fail-closed policy withdrawal**: If the Jamf configuration profile is removed or corrupted, `aspis-service.py` detects the forced-preference loss within 5 seconds, closes `/private/var/db/aspis-gateway/docker.sock`, stops the VM, updates `status.plist` to `policy_unavailable`, and logs an error event.
 
 ## 5. Automated VM Patching & Rotation
 
@@ -78,12 +78,12 @@ Enforce tamper resistance and prevent runtime bypass alongside the Jamf configur
 - **Urgent CVE advisory**: Increment `MinVMGeneration` in the Jamf `AspisPolicy` profile (or run `check-vm-freshness.sh` with Jamf parameter `$4=--force`). Supervisors detect the change automatically and recreate the VM.
 - **Toolchain upgrades**: Stop the daemon (`launchctl bootout system/org.example.colima.aspis`), install the updated `AspisToolchain.pkg` or `AspisService.pkg`, and bootstrap the daemon again. Because `toolchainFingerprint` changes, the supervisor automatically recreates the VM on startup so guest packages and binaries stay aligned.
 
-## 6. Fleet Health, Inventory & SIEM Alerting (osquery via Carbon Black)
+## 6. Fleet Health, Inventory & SIEM Alerting (osquery)
 
-Health and inventory are collected through **osquery via Carbon Black** rather than Jamf Extension Attributes:
+Health and inventory are collected through **osquery** (standalone or via an EDR osquery integration) rather than Jamf Extension Attributes:
 
 - **Supervisor status snapshot**: `aspis-service.py` atomically writes `/private/var/db/aspis-status/status.plist` (and `status.json`, mode `0644`, no secrets) on every state change and every 60 seconds while healthy.
-- **osquery pack**: Import the queries in [../osquery/aspis-health.conf](../osquery/aspis-health.conf) into Carbon Black Live Query / scheduled osquery packs:
+- **osquery pack**: Import the queries in [../osquery/aspis-health.conf](../osquery/aspis-health.conf) into your scheduled osquery packs or EDR live-query platform:
   - `aspis_service_health` — full inventory from `status.plist` (`status`, `vmGeneration`, `vmAgeDays`, `vmStale`, `vmCpus`, `vmMemoryGiB`, `policySha256`, `colimaVersion`, `limaVersion`, `dockerVersion`, `sysboxVersion`)
   - `aspis_health_alert` — alerts when `status != 'healthy'`, `vmStale = 1`, or `updatedAtEpoch` is older than 5 minutes
   - `aspis_mdm_policy` — confirms forced `org.example.colima.aspis` / `AspisPolicy` via macOS `managed_policies`
@@ -93,4 +93,4 @@ Health and inventory are collected through **osquery via Carbon Black** rather t
 - **Audit logs**:
   - Structured JSONL records from the supervisor, socket relay, AuthZ plugin, and daemon proxy are written to `/private/var/log/aspis-audit.jsonl` (never containing environment variable values or secrets).
   - Events with `"decision": "deny"` or `"decision": "error"` are also mirrored to macOS Unified Logging (`aspis-audit`, `daemon.notice`).
-  - Forward `/private/var/log/aspis-audit.jsonl`, Unified Logging `aspis-audit` events, Carbon Black tamper/process rules, and osquery alert results to your SIEM for SecOps alerting.
+  - Forward `/private/var/log/aspis-audit.jsonl`, Unified Logging `aspis-audit` events, EDR file-integrity/process monitoring alerts, and osquery alert results to your SIEM for SecOps alerting.

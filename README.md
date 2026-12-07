@@ -46,7 +46,7 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
   - Legacy non-BuildKit builds (`DOCKER_BUILDKIT=0` / `POST /build`) are disabled by default (`AllowLegacyBuild: false`); when enabled, `aspis-authz` blocks remote URL contexts, `--network=host`, unconfined `SecurityOpt`, and `--build-arg` keys matching `DeniedEnvPatterns`.
   - Docker daemon configuration enables BuildKit without `security.insecure` or `network.host` entitlements, and requires `DaemonProxyHosts` so BuildKit `FROM` pulls are always gated through `aspis-authz`'s daemon-only loopback `CONNECT` proxy (`127.0.0.1:3128`) without affecting container networking.
 - **Known runtime boundary**: Sysbox CE shares a single subordinate UID/GID range across containers (blocking host-root escalation while not assigning distinct UID ranges per container). Docker's embedded BuildKit worker runs `RUN` steps inside the VM without Sysbox user-namespace isolation; pair BuildKit hardening above with trusted corporate base images and VM rotation.
-- **Required companion control**: Pair Aspis with endpoint binary blocking (e.g., Carbon Black, Santa, or Jamf Blueprints) to deny execution of unmanaged container runtimes (`colima`, `limactl`, `dockerd`, Podman, OrbStack, Rancher Desktop, Docker Desktop) outside `/Library/Application Support/Aspis`.
+- **Required companion control**: Pair Aspis with endpoint monitoring and/or binary controls — EDR / osquery monitoring (for detective alerting on unmanaged runtime launches) and optionally Jamf Restricted Software / Blueprints or Santa (for preventive blocking) — covering unmanaged container runtimes (`colima`, `limactl`, `dockerd`, Podman, OrbStack, Rancher Desktop, Docker Desktop) outside `/Library/Application Support/Aspis`.
 
 ### 2. Credential & Secret Boundary
 
@@ -68,10 +68,10 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 - Both the LaunchDaemon supervisor (`service/aspis-service.py`) and the scheduled Jamf maintenance script (`jamf/check-vm-freshness.sh`) evaluate VM freshness against `MinVMGeneration` and `MaxVMAgeDays`.
 - On scheduled monthly rotation, toolchain upgrade, or an immediate CVE advisory (bumping `MinVMGeneration` in Jamf or passing `--force`), Aspis cleanly deletes and recreates the VM from current stock binaries and base images. Developer source code in `~/workspace` lives on the host and is unaffected.
 
-### 5. MDM Distribution, Carbon Black / osquery Inventory & SIEM Alerting
+### 5. MDM Distribution, EDR / osquery Inventory & SIEM Alerting
 
-- **Configuration & integrity**: Distribute `jamf/aspis-policy.mobileconfig` via Jamf Pro forced preferences and protect `/Library/Application Support/Aspis`, `/Library/LaunchDaemons/org.example.colima.aspis.plist`, and `/private/var/db/aspis` with Carbon Black file-integrity and execution rules.
-- **Health & inventory via osquery (Carbon Black)**: `service/aspis-service.py` publishes an atomic, secret-free health snapshot to `/private/var/db/aspis-status/status.plist` (and `status.json`), refreshed on every state transition and every 60 seconds while healthy. Use [osquery/aspis-health.conf](osquery/aspis-health.conf) through Carbon Black Live Query / scheduled osquery packs to monitor:
+- **Configuration & tamper monitoring**: Distribute `jamf/aspis-policy.mobileconfig` via Jamf Pro forced preferences and monitor `/Library/Application Support/Aspis`, `/Library/LaunchDaemons/org.example.colima.aspis.plist`, and `/private/var/db/aspis` with EDR file-integrity and process-monitoring rules (alerting SecOps on unauthorized edits or unmanaged runtime execution).
+- **Health & inventory via osquery**: `service/aspis-service.py` publishes an atomic, secret-free health snapshot to `/private/var/db/aspis-status/status.plist` (and `status.json`), refreshed on every state transition and every 60 seconds while healthy. Run [osquery/aspis-health.conf](osquery/aspis-health.conf) through scheduled osquery packs or EDR live-query integrations to monitor:
   - Service status, heartbeat freshness (`updatedAtEpoch`), VM generation, VM age, sizing, and guest/host versions (`plist` table)
   - Forced Jamf `AspisPolicy` presence (`managed_policies` table)
   - LaunchDaemon integrity (`launchd` table) and binary SHA-256 integrity (`file` + `hash` tables)
@@ -89,7 +89,7 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 | `service/socket-relay.py` | Thin peer-authenticated Unix socket relay exposing `/private/var/db/aspis-gateway/docker.sock`. |
 | `service/prepare-vm.sh` | Provisions stock Colima VM with Sysbox CE, `aspis-authz`, BuildKit hardening, and `vm-state.json`. |
 | `jamf/` | Configuration profile, LaunchDaemon plist, activation, VM freshness script, and `.pkg` builders. |
-| `osquery/aspis-health.conf` | Carbon Black / osquery pack for service health, VM age/generation, MDM policy, binary hashes, and unmanaged runtime detection. |
+| `osquery/aspis-health.conf` | osquery pack for service health, VM age/generation, MDM policy, binary hashes, and unmanaged runtime detection. |
 | `tests/` | Python unit tests for the policy reader, supervisor lifecycle/workspace checks, and socket relay. |
 | `verify.sh` | Local developer & security verification harness (unit tests + optional disposable VM check). |
 
@@ -101,4 +101,4 @@ Run the offline test suite (policy reader, Go AuthZ plugin, supervisor lifecycle
 sh verify.sh
 ```
 
-See [Jamf Pro Deployment & Operations Guide](jamf/README.md) for packaging, MDM rollout, Carbon Black / EDR rules, VM rotation scheduling, and SIEM integration.
+See [Jamf Pro Deployment & Operations Guide](jamf/README.md) for packaging, MDM rollout, EDR/osquery monitoring, VM rotation scheduling, and SIEM integration.

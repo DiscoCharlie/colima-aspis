@@ -279,7 +279,7 @@ def write_health_status(
     status_dir=STATUS_DIR,
     now=None,
 ):
-    """Write atomic, world-readable status.plist and status.json for osquery / Carbon Black inventory.
+    """Write atomic, world-readable status.plist and status.json for osquery inventory.
 
     Never writes credentials, tokens, or secret values.
     """
