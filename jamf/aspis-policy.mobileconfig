@@ -66,6 +66,9 @@
                                     </array>
                                     <key>MinVMGeneration</key><integer>1</integer>
                                     <key>MaxVMAgeDays</key><integer>30</integer>
+                                    <key>VMCpus</key><integer>4</integer>
+                                    <key>VMMemoryGiB</key><integer>8</integer>
+                                    <key>VMDiskGiB</key><integer>60</integer>
                                     <key>AllowImageLoad</key><false/>
                                     <key>AllowLegacyBuild</key><false/>
                                     <key>AllowBuildSecrets</key><false/>

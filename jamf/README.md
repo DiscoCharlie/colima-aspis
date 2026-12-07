@@ -1,6 +1,6 @@
-# Deploy and Operate Aspis with Jamf Pro
+# Deploy and Operate Aspis with Jamf Pro and Carbon Black
 
-Jamf Pro distributes the forced `AspisPolicy` configuration profile, signed stock toolchain package, signed service package (including `aspis-policy-reader` and the Linux ARM64 `aspis-authz` binary), scheduled VM rotation policy, and compliance Extension Attribute.
+Jamf Pro distributes the forced `AspisPolicy` configuration profile, signed stock toolchain package, signed service package (including `aspis-policy-reader` and the Linux ARM64 `aspis-authz` binary), and scheduled VM rotation policy. Carbon Black enforces file integrity, blocks unmanaged runtimes, and collects fleet health and inventory via osquery.
 
 ## 1. Configure and Sign the Forced Policy Profile
 
@@ -17,6 +17,9 @@ Edit [aspis-policy.mobileconfig](aspis-policy.mobileconfig) under domain `org.ex
 | `DeniedEnvPatterns` | Array of String | Case-insensitive variable names or glob patterns blocked on container create, `exec`, and legacy `--build-arg`. |
 | `MinVMGeneration` | Integer | Minimum required VM generation. Increment to trigger immediate fleet-wide VM recreation on CVE advisories. |
 | `MaxVMAgeDays` | Integer | Maximum VM age in days before scheduled rotation (e.g., `30`). |
+| `VMCpus` | Integer | Optional VM vCPU allocation (default `4`, policy bounds `2–16`; host-clamped to `host_cpus - 2`). |
+| `VMMemoryGiB` | Integer | Optional VM RAM in GiB (default `8`, policy bounds `2–64`; host-clamped to 60% of physical Mac RAM). |
+| `VMDiskGiB` | Integer | Optional VM disk in GiB (default `60`, policy bounds `20–256`). |
 | `AllowImageLoad` | Boolean | Whether `docker load` is permitted (default `false`). |
 | `AllowLegacyBuild` | Boolean | Whether legacy `DOCKER_BUILDKIT=0` builds (`POST /build`) are permitted (default `false`). |
 | `AllowBuildSecrets` | Boolean | Whether `docker build --secret` streaming from the macOS host is permitted (default `false`; `--ssh` is always blocked). |
@@ -75,13 +78,19 @@ Enforce tamper resistance and prevent runtime bypass alongside the Jamf configur
 - **Urgent CVE advisory**: Increment `MinVMGeneration` in the Jamf `AspisPolicy` profile (or run `check-vm-freshness.sh` with Jamf parameter `$4=--force`). Supervisors detect the change automatically and recreate the VM.
 - **Toolchain upgrades**: Stop the daemon (`launchctl bootout system/org.example.colima.aspis`), install the updated `AspisToolchain.pkg` or `AspisService.pkg`, and bootstrap the daemon again. Because `toolchainFingerprint` changes, the supervisor automatically recreates the VM on startup so guest packages and binaries stay aligned.
 
-## 6. Drift Detection & SIEM / SecOps Alerting
+## 6. Fleet Health, Inventory & SIEM Alerting (osquery via Carbon Black)
 
-- **Jamf Extension Attribute**: Create a String Computer Extension Attribute using [aspis-inventory.sh](aspis-inventory.sh). Expected values:
-  - `healthy:gen=<N>:age=<D>d` — compliant
-  - `vm-stale-generation:...` or `vm-expired:...` — requires VM rotation
-  - `daemon-stopped`, `policy-unavailable`, `reader-missing`, `reader-untrusted` — alert SecOps and remediate
+Health and inventory are collected through **osquery via Carbon Black** rather than Jamf Extension Attributes:
+
+- **Supervisor status snapshot**: `aspis-service.py` atomically writes `/private/var/db/aspis-status/status.plist` (and `status.json`, mode `0644`, no secrets) on every state change and every 60 seconds while healthy.
+- **osquery pack**: Import the queries in [../osquery/aspis-health.conf](../osquery/aspis-health.conf) into Carbon Black Live Query / scheduled osquery packs:
+  - `aspis_service_health` — full inventory from `status.plist` (`status`, `vmGeneration`, `vmAgeDays`, `vmStale`, `vmCpus`, `vmMemoryGiB`, `policySha256`, `colimaVersion`, `limaVersion`, `dockerVersion`, `sysboxVersion`)
+  - `aspis_health_alert` — alerts when `status != 'healthy'`, `vmStale = 1`, or `updatedAtEpoch` is older than 5 minutes
+  - `aspis_mdm_policy` — confirms forced `org.example.colima.aspis` / `AspisPolicy` via macOS `managed_policies`
+  - `aspis_launchd_integrity` — checks `org.example.colima.aspis` in `launchd`
+  - `aspis_binary_integrity` — checks ownership, permissions, symlink status, and SHA-256 hashes of installed binaries and scripts
+  - `aspis_unmanaged_runtimes` — detects any container runtime running outside `/Library/Application Support/Aspis/toolchain`
 - **Audit logs**:
   - Structured JSONL records from the supervisor, socket relay, AuthZ plugin, and daemon proxy are written to `/private/var/log/aspis-audit.jsonl` (never containing environment variable values or secrets).
   - Events with `"decision": "deny"` or `"decision": "error"` are also mirrored to macOS Unified Logging (`aspis-audit`, `daemon.notice`).
-  - Forward `/private/var/log/aspis-audit.jsonl`, Unified Logging `aspis-audit` events, Carbon Black tamper alerts, and Jamf Extension Attribute drift webhooks to your SIEM for SecOps alerting.
+  - Forward `/private/var/log/aspis-audit.jsonl`, Unified Logging `aspis-audit` events, Carbon Black tamper/process rules, and osquery alert results to your SIEM for SecOps alerting.

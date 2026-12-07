@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import plistlib
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -92,6 +93,23 @@ class ManagedServiceTests(unittest.TestCase):
         self.assertTrue(stale)
         self.assertEqual(reason, "workspace_changed")
 
+    def test_effective_vm_resources_clamps_to_host_limits(self):
+        # Small 8-core / 16 GiB Mac requesting 8 CPUs and 16 GiB RAM gets clamped safely.
+        cpus, mem, disk = aspis_service.effective_vm_resources(
+            {"vmCpus": 8, "vmMemoryGiB": 16, "vmDiskGiB": 80},
+            host_cpus=8,
+            host_memory_gib=16,
+        )
+        self.assertEqual((cpus, mem, disk), (6, 9, 80))
+
+        # Large 14-core / 48 GiB Mac gets full requested allocation.
+        cpus, mem, disk = aspis_service.effective_vm_resources(
+            {"vmCpus": 8, "vmMemoryGiB": 16, "vmDiskGiB": 100},
+            host_cpus=14,
+            host_memory_gib=48,
+        )
+        self.assertEqual((cpus, mem, disk), (8, 16, 100))
+
     def test_audit_logger_writes_valid_jsonl(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_file = Path(tmp) / "aspis-audit.jsonl"
@@ -104,6 +122,42 @@ class ManagedServiceTests(unittest.TestCase):
             self.assertEqual(entry["event"], "service_ready")
             self.assertEqual(entry["decision"], "info")
             self.assertEqual(entry["vm_generation"], 2)
+
+    def test_write_health_status_emits_plist_and_json_for_osquery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+            policy = {"minVMGeneration": 2, "maxVMAgeDays": 30}
+            vm_state = {
+                "vmGeneration": 2,
+                "toolchainFingerprint": "abcd1234",
+                "createdAt": (now - timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+                "vmCpus": 6,
+                "vmMemoryGiB": 12,
+                "vmDiskGiB": 60,
+                "colimaVersion": "colima version v0.10.3",
+                "limaVersion": "limactl version 2.2.1",
+                "dockerVersion": "29.10.1",
+                "sysboxVersion": "0.7.2.linux",
+            }
+            aspis_service.write_health_status(
+                "healthy",
+                reason="ready",
+                policy=policy,
+                policy_bytes=b'{"version":1}',
+                vm_state=vm_state,
+                vm_stale=False,
+                status_dir=tmp,
+                now=now,
+            )
+            json_data = json.loads((Path(tmp) / "status.json").read_text(encoding="utf-8"))
+            plist_data = plistlib.loads((Path(tmp) / "status.plist").read_bytes())
+            self.assertEqual(json_data, plist_data)
+            self.assertEqual(plist_data["status"], "healthy")
+            self.assertEqual(plist_data["vmAgeDays"], 7)
+            self.assertEqual(plist_data["vmCpus"], 6)
+            self.assertEqual(plist_data["vmMemoryGiB"], 12)
+            self.assertFalse(plist_data["vmStale"])
+            self.assertEqual(plist_data["updatedAtEpoch"], int(now.timestamp()))
 
 
 if __name__ == "__main__":

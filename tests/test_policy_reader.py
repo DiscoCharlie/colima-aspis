@@ -78,9 +78,27 @@ class PolicyReaderTests(unittest.TestCase):
         self.assertEqual(parsed["workspaceSubpath"], "workspace")
         self.assertEqual(parsed["minVMGeneration"], 1)
         self.assertEqual(parsed["maxVMAgeDays"], 30)
+        self.assertEqual(parsed["vmCpus"], 4)
+        self.assertEqual(parsed["vmMemoryGiB"], 8)
+        self.assertEqual(parsed["vmDiskGiB"], 60)
         self.assertFalse(parsed["allowImageLoad"])
         self.assertFalse(parsed["allowLegacyBuild"])
         self.assertFalse(parsed["allowBuildSecrets"])
+
+    def test_rejects_out_of_bounds_vm_sizing(self):
+        for bad_field, bad_val in [("VMCpus", 1), ("VMCpus", 32), ("VMMemoryGiB", 1), ("VMMemoryGiB", 128), ("VMDiskGiB", 10)]:
+            profile = self.write_profile(
+                {
+                    "Version": 1,
+                    "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                    "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                    "MinVMGeneration": 1,
+                    "MaxVMAgeDays": 30,
+                    bad_field: bad_val,
+                }
+            )
+            res = self.run_validate(profile)
+            self.assertNotEqual(res.returncode, 0, f"expected {bad_field}={bad_val} to fail")
 
     def test_rejects_missing_daemon_proxy_hosts(self):
         profile = self.write_profile(

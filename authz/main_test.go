@@ -85,15 +85,29 @@ func TestDeveloperWorkflowsAllowed(t *testing.T) {
 	}
 
 	// Standard lifecycle, Compose, exec, archive, network, and local volume routes.
+	createReq := makeCreateReq(t, map[string]any{
+		"Image": "myapp:dev",
+		"HostConfig": map[string]any{
+			"Binds": []string{filepath.Join(ws, "myservice") + ":/app:rw"},
+		},
+	})
+	eng.HandleResponse(authZRequest{
+		RequestMethod:      http.MethodPost,
+		RequestURI:         "/v1.47/containers/create?name=dev-app",
+		RequestBody:        createReq.RequestBody,
+		ResponseBody:       []byte(`{"Id":"abc123def4560000000000000000000000000000000000000000000000000000"}`),
+		ResponseStatusCode: http.StatusCreated,
+	})
 	allowedCalls := []authZRequest{
 		{RequestMethod: http.MethodHead, RequestURI: "/_ping"},
 		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/version"},
 		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/containers/json"},
-		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123/start"},
-		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123/stop"},
-		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/containers/abc123/logs?stdout=1"},
-		{RequestMethod: http.MethodPut, RequestURI: "/v1.47/containers/abc123/archive?path=/tmp"},
-		{RequestMethod: http.MethodDelete, RequestURI: "/v1.47/containers/abc123"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123def456/start"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/dev-app/restart"},
+		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/containers/abc123def456/stop"},
+		{RequestMethod: http.MethodGet, RequestURI: "/v1.47/containers/abc123def456/logs?stdout=1"},
+		{RequestMethod: http.MethodPut, RequestURI: "/v1.47/containers/abc123def456/archive?path=/tmp"},
+		{RequestMethod: http.MethodDelete, RequestURI: "/v1.47/containers/abc123def456"},
 		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/exec/exec1/start"},
 		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/auth"},
 		{RequestMethod: http.MethodPost, RequestURI: "/v1.47/grpc"},
@@ -284,6 +298,118 @@ func TestSymlinkEscapeIntoGuestDenied(t *testing.T) {
 	}))
 	if allow || reason != "symlink_mount_denied" {
 		t.Fatalf("expected symlink_mount_denied for symlinked workspace root, got allow=%v reason=%q", allow, reason)
+	}
+}
+
+func TestCreateToStartTOCTOU(t *testing.T) {
+	p, ws := testPolicy(t)
+	stateFile := filepath.Join(t.TempDir(), "containers.json")
+	eng := NewEngineWithState(p, NewAuditor(&bytes.Buffer{}), stateFile)
+
+	swapDir := filepath.Join(ws, "swapdir")
+	if err := os.MkdirAll(swapDir, 0o700); err != nil {
+		t.Fatalf("mkdir swapdir failed: %v", err)
+	}
+
+	createReq := makeCreateReq(t, map[string]any{
+		"Image": "myapp:dev",
+		"Env":   []string{"APP_TOKEN=super-secret-value"},
+		"HostConfig": map[string]any{
+			"Binds": []string{swapDir + ":/app"},
+		},
+	})
+	allow, reason, msg := eng.Evaluate(createReq)
+	if !allow {
+		t.Fatalf("expected create allowed before swap, got deny (%s): %s", reason, msg)
+	}
+
+	cid := "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+	eng.HandleResponse(authZRequest{
+		RequestMethod:      http.MethodPost,
+		RequestURI:         "/v1.47/containers/create?name=toctou-app",
+		RequestBody:        createReq.RequestBody,
+		ResponseBody:       []byte(`{"Id":"` + cid + `"}`),
+		ResponseStatusCode: http.StatusCreated,
+	})
+
+	// Persisted store must NOT contain raw env values.
+	persisted, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read persisted state failed: %v", err)
+	}
+	if bytes.Contains(persisted, []byte("super-secret-value")) {
+		t.Fatalf("persisted container store leaked env value!")
+	}
+
+	// Reload into a fresh Engine instance to prove persistence across restarts.
+	eng2 := NewEngineWithState(p, NewAuditor(&bytes.Buffer{}), stateFile)
+
+	// Start succeeds while swapDir is still a real directory.
+	allow, reason, msg = eng2.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/containers/" + cid[:12] + "/start",
+	})
+	if !allow {
+		t.Fatalf("expected start allowed before swap, got deny (%s): %s", reason, msg)
+	}
+
+	// Untracked container start fails closed.
+	allow, reason, _ = eng2.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/containers/deadbeef0000/start",
+	})
+	if allow || reason != "untracked_container_start" {
+		t.Fatalf("expected untracked_container_start, got allow=%v reason=%q", allow, reason)
+	}
+
+	// TOCTOU attack: swap real directory for symlink to /etc between create and start!
+	if err := os.RemoveAll(swapDir); err != nil {
+		t.Fatalf("remove swapdir failed: %v", err)
+	}
+	if err := os.Symlink("/etc", swapDir); err != nil {
+		t.Fatalf("symlink swap failed: %v", err)
+	}
+
+	for _, action := range []string{"start", "restart"} {
+		allow, reason, _ = eng2.Evaluate(authZRequest{
+			RequestMethod: http.MethodPost,
+			RequestURI:    "/v1.47/containers/toctou-app/" + action,
+		})
+		if allow || reason != "symlink_mount_denied" {
+			t.Fatalf("expected symlink_mount_denied on %s after TOCTOU swap, got allow=%v reason=%q", action, allow, reason)
+		}
+	}
+
+	// Restore real dir, tighten policy env denylist, and verify start re-checks current policy.
+	_ = os.Remove(swapDir)
+	_ = os.MkdirAll(swapDir, 0o700)
+	p.DeniedEnvPatterns = append(p.DeniedEnvPatterns, "APP_TOKEN")
+	eng2.UpdatePolicy(p)
+	allow, reason, _ = eng2.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/containers/toctou-app/start",
+	})
+	if allow || reason != "denied_env_var" {
+		t.Fatalf("expected denied_env_var after policy tightening, got allow=%v reason=%q", allow, reason)
+	}
+
+	// Rename + delete lifecycle tracking.
+	eng2.HandleResponse(authZRequest{
+		RequestMethod:      http.MethodPost,
+		RequestURI:         "/v1.47/containers/toctou-app/rename?name=renamed-app",
+		ResponseStatusCode: http.StatusNoContent,
+	})
+	eng2.HandleResponse(authZRequest{
+		RequestMethod:      http.MethodDelete,
+		RequestURI:         "/v1.47/containers/renamed-app",
+		ResponseStatusCode: http.StatusNoContent,
+	})
+	allow, reason, _ = eng2.Evaluate(authZRequest{
+		RequestMethod: http.MethodPost,
+		RequestURI:    "/v1.47/containers/renamed-app/start",
+	})
+	if allow || reason != "untracked_container_start" {
+		t.Fatalf("expected untracked_container_start after delete, got allow=%v reason=%q", allow, reason)
 	}
 }
 

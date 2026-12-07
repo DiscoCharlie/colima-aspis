@@ -6,6 +6,7 @@ import grp
 import hashlib
 import json
 import os
+import plistlib
 import pwd
 import signal
 import stat
@@ -20,6 +21,7 @@ from pathlib import Path
 INSTALL = Path("/Library/Application Support/Aspis")
 STATE = Path("/private/var/db/aspis")
 FRONT = Path("/private/var/db/aspis-gateway")
+STATUS_DIR = Path("/private/var/db/aspis-status")
 SOCKET = FRONT / "docker.sock"
 AUDIT_LOG = Path("/private/var/log/aspis-audit.jsonl")
 TOOLS = INSTALL / "toolchain/bin"
@@ -181,6 +183,42 @@ def resolve_workspace_root(state_dir, policy):
     return validate_workspace_root(candidate, policy["workspaceSubpath"])
 
 
+def detect_host_resources():
+    """Return (host_cpus, host_memory_gib) on macOS with safe fallbacks."""
+    host_cpus = os.cpu_count() or 4
+    host_mem_gib = 16
+    try:
+        out = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+        mem_bytes = int(out)
+        if mem_bytes > 0:
+            host_mem_gib = max(4, mem_bytes // (1024 ** 3))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return host_cpus, host_mem_gib
+
+
+def effective_vm_resources(policy, host_cpus=None, host_memory_gib=None):
+    """Clamp Jamf-requested VM resources to safe bounds for the physical Mac."""
+    if host_cpus is None or host_memory_gib is None:
+        detected_cpus, detected_mem = detect_host_resources()
+        if host_cpus is None:
+            host_cpus = detected_cpus
+        if host_memory_gib is None:
+            host_memory_gib = detected_mem
+
+    req_cpus = int(policy.get("vmCpus", 4))
+    req_mem = int(policy.get("vmMemoryGiB", 8))
+    req_disk = int(policy.get("vmDiskGiB", 60))
+
+    max_safe_cpus = max(2, min(16, int(host_cpus) - 2))
+    max_safe_mem = max(2, min(64, int(int(host_memory_gib) * 0.6)))
+
+    cpus = max(2, min(req_cpus, max_safe_cpus))
+    memory_gib = max(2, min(req_mem, max_safe_mem))
+    disk_gib = max(20, min(req_disk, 256))
+    return cpus, memory_gib, disk_gib
+
+
 def toolchain_fingerprint(colima_bin=COLIMA, limactl_bin=LIMACTL, authz_bin=AUTHZ_BIN):
     """Compute a deterministic fingerprint of the installed stock toolchain and AuthZ binary."""
     digest = hashlib.sha256()
@@ -224,6 +262,80 @@ def evaluate_vm_freshness(vm_state, policy, expected_workspace, expected_fingerp
         return True, "vm_age_exceeded"
 
     return False, "fresh"
+
+
+def write_health_status(
+    status,
+    reason="",
+    policy=None,
+    policy_bytes=None,
+    vm_state=None,
+    vm_stale=False,
+    status_dir=STATUS_DIR,
+    now=None,
+):
+    """Write atomic, world-readable status.plist and status.json for osquery / Carbon Black inventory.
+
+    Never writes credentials, tokens, or secret values.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    record = {
+        "schemaVersion": 1,
+        "status": str(status),
+        "reason": str(reason),
+        "updatedAt": current_time.isoformat().replace("+00:00", "Z"),
+        "updatedAtEpoch": int(current_time.timestamp()),
+        "servicePid": os.getpid(),
+        "policySha256": hashlib.sha256(policy_bytes).hexdigest()[:16] if policy_bytes else "",
+        "minVMGeneration": int(policy.get("minVMGeneration", 0)) if isinstance(policy, dict) else 0,
+        "maxVMAgeDays": int(policy.get("maxVMAgeDays", 0)) if isinstance(policy, dict) else 0,
+        "vmGeneration": 0,
+        "vmAgeDays": -1,
+        "vmCreatedAt": "",
+        "vmStale": bool(vm_stale),
+        "vmCpus": 0,
+        "vmMemoryGiB": 0,
+        "vmDiskGiB": 0,
+        "colimaVersion": "",
+        "limaVersion": "",
+        "dockerVersion": "",
+        "sysboxVersion": "",
+        "toolchainFingerprint": "",
+    }
+    if isinstance(vm_state, dict):
+        record["vmGeneration"] = int(vm_state.get("vmGeneration", 0) or 0)
+        record["vmCreatedAt"] = str(vm_state.get("createdAt", ""))
+        record["vmCpus"] = int(vm_state.get("vmCpus", 0) or 0)
+        record["vmMemoryGiB"] = int(vm_state.get("vmMemoryGiB", 0) or 0)
+        record["vmDiskGiB"] = int(vm_state.get("vmDiskGiB", 0) or 0)
+        record["colimaVersion"] = str(vm_state.get("colimaVersion", ""))
+        record["limaVersion"] = str(vm_state.get("limaVersion", ""))
+        record["dockerVersion"] = str(vm_state.get("dockerVersion", ""))
+        record["sysboxVersion"] = str(vm_state.get("sysboxVersion", ""))
+        record["toolchainFingerprint"] = str(vm_state.get("toolchainFingerprint", ""))
+        created_raw = record["vmCreatedAt"]
+        if created_raw:
+            try:
+                created_at = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                record["vmAgeDays"] = max(0, int((current_time - created_at).total_seconds() // 86400))
+            except ValueError:
+                pass
+
+    target_dir = Path(status_dir)
+    try:
+        target_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        json_tmp = target_dir / "status.json.tmp"
+        json_tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(json_tmp, 0o644)
+        json_tmp.replace(target_dir / "status.json")
+
+        plist_tmp = target_dir / "status.plist.tmp"
+        plist_tmp.write_bytes(plistlib.dumps(record, fmt=plistlib.FMT_XML, sort_keys=True))
+        os.chmod(plist_tmp, 0o644)
+        plist_tmp.replace(target_dir / "status.plist")
+    except OSError:
+        pass
+    return record
 
 
 def load_vm_state(state_dir):
@@ -351,8 +463,12 @@ def delete_stale_vm(env, audit, reason):
             pass
 
 
-def prepare_vm(env, policy_file, workspace_root, vm_gen, fp, expected_policy_bytes):
+def prepare_vm(env, policy_file, workspace_root, vm_gen, fp, expected_policy_bytes, vm_cpus, vm_memory_gib, vm_disk_gib):
     deadline = time.monotonic() + 600
+    prep_env = dict(env)
+    prep_env["ASPIS_VM_CPUS"] = str(vm_cpus)
+    prep_env["ASPIS_VM_MEMORY_GIB"] = str(vm_memory_gib)
+    prep_env["ASPIS_VM_DISK_GIB"] = str(vm_disk_gib)
     cmd = [
         "/bin/sh",
         str(INSTALL / "service/prepare-vm.sh"),
@@ -362,7 +478,7 @@ def prepare_vm(env, policy_file, workspace_root, vm_gen, fp, expected_policy_byt
         fp,
         str(STATE / "vm-state.json"),
     ]
-    with subprocess.Popen(cmd, env=env, cwd=STATE, stdin=subprocess.DEVNULL, start_new_session=True) as setup:
+    with subprocess.Popen(cmd, env=prep_env, cwd=STATE, stdin=subprocess.DEVNULL, start_new_session=True) as setup:
         try:
             while setup.poll() is None:
                 if STOP.wait(3) or read_policy(env) != expected_policy_bytes:
@@ -379,9 +495,13 @@ def serve(env, gid, audit):
     raw_sock = Path(env["COLIMA_HOME"]) / PROFILE / "docker.sock"
     remove_listener()
     journal_proc = None
+    policy = None
+    expected = b""
     try:
+        write_health_status("starting", reason="initializing", vm_state=load_vm_state(STATE))
         expected = read_policy(env)
         if not expected or STOP.is_set():
+            write_health_status("policy_unavailable", reason="forced_policy_missing", vm_state=load_vm_state(STATE))
             raise ValueError("forced Aspis policy is unavailable")
         policy = json.loads(expected)
         workspace_root = resolve_workspace_root(STATE, policy)
@@ -390,10 +510,12 @@ def serve(env, gid, audit):
         force_marker = STATE / "force-recreate"
         vm_state = load_vm_state(STATE)
         if force_marker.exists():
+            write_health_status("recreating", reason="forced_by_mdm", policy=policy, policy_bytes=expected, vm_state=vm_state, vm_stale=True)
             delete_stale_vm(env, audit, "forced_by_mdm")
         elif vm_state is not None:
             stale, stale_reason = evaluate_vm_freshness(vm_state, policy, workspace_root, fp)
             if stale:
+                write_health_status("recreating", reason=stale_reason, policy=policy, policy_bytes=expected, vm_state=vm_state, vm_stale=True)
                 delete_stale_vm(env, audit, stale_reason)
 
         effective_policy = dict(policy)
@@ -401,7 +523,8 @@ def serve(env, gid, audit):
         policy_file = STATE / "effective-policy.json"
         policy_file.write_text(json.dumps(effective_policy, sort_keys=True) + "\n", encoding="utf-8")
 
-        prepare_vm(env, policy_file, workspace_root, policy["minVMGeneration"], fp, expected)
+        vm_cpus, vm_memory_gib, vm_disk_gib = effective_vm_resources(policy)
+        prepare_vm(env, policy_file, workspace_root, policy["minVMGeneration"], fp, expected, vm_cpus, vm_memory_gib, vm_disk_gib)
         if STOP.is_set() or read_policy(env) != expected:
             raise ValueError("forced policy changed during VM startup")
 
@@ -438,20 +561,27 @@ def serve(env, gid, audit):
             threading.Thread(target=stream_process_lines, args=(relay, audit), daemon=True).start()
             announced = False
             deadline = time.monotonic() + 30
+            last_heartbeat = 0.0
             try:
                 while not STOP.wait(5):
                     if relay.poll() is not None:
                         raise ValueError("socket relay exited unexpectedly")
                     if force_marker.exists():
+                        write_health_status("recreating", reason="forced_by_mdm", policy=policy, policy_bytes=expected, vm_state=load_vm_state(STATE), vm_stale=True)
                         raise ValueError("VM recreate requested by scheduled maintenance")
                     if read_policy(env) != expected:
+                        write_health_status("policy_unavailable", reason="policy_changed_or_withdrawn", policy=policy, policy_bytes=expected, vm_state=load_vm_state(STATE))
                         raise ValueError("forced policy changed or was withdrawn")
                     current_state = load_vm_state(STATE)
                     stale, stale_reason = evaluate_vm_freshness(current_state, policy, workspace_root, fp)
                     if stale:
+                        write_health_status("recreating", reason=stale_reason, policy=policy, policy_bytes=expected, vm_state=current_state, vm_stale=True)
                         raise ValueError(f"VM lifecycle threshold reached: {stale_reason}")
+                    now_mono = time.monotonic()
                     if not announced:
                         if listener_ready(gid):
+                            write_health_status("healthy", reason="ready", policy=policy, policy_bytes=expected, vm_state=current_state, vm_stale=False)
+                            last_heartbeat = now_mono
                             audit.emit(
                                 "service_ready",
                                 "info",
@@ -460,8 +590,11 @@ def serve(env, gid, audit):
                                 vm_generation=policy["minVMGeneration"],
                             )
                             announced = True
-                        elif time.monotonic() >= deadline:
+                        elif now_mono >= deadline:
                             raise ValueError("socket relay did not publish frontend socket")
+                    elif now_mono - last_heartbeat >= 60.0:
+                        write_health_status("healthy", reason="ready", policy=policy, policy_bytes=expected, vm_state=current_state, vm_stale=False)
+                        last_heartbeat = now_mono
             finally:
                 try:
                     remove_listener()
@@ -505,8 +638,10 @@ def main():
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 audit.emit("service_cycle", "error", reason="restarting", detail=str(exc))
                 if not STOP.is_set():
+                    write_health_status("degraded", reason="restarting", vm_state=load_vm_state(STATE))
                     STOP.wait(10)
     finally:
+        write_health_status("stopped", reason="shutdown", vm_state=load_vm_state(STATE))
         lock.close()
 
 

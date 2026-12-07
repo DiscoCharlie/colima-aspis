@@ -32,7 +32,7 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 - **Admin-owned LaunchDaemon (`_aspis`)**: Colima runs under an unprivileged, non-admin service account (`_aspis`) managed by `/Library/LaunchDaemons/org.example.colima.aspis.plist`. State, SSH keys, and `colima.yaml` live in `0700` `_aspis`-owned storage (`/private/var/db/aspis`), preventing developers from running `colima ssh` or altering profiles.
 - **Forced MDM policy**: `policy-reader.swift` reads `AspisPolicy` strictly via `CFPreferencesAppValueIsForced`. If policy is withdrawn or invalid, the supervisor closes the socket and stops the VM.
 - **Scoped workspace mount only**: `$HOME` is never mounted into the VM. Only a validated workspace directory (default `~/workspace`) is shared via `virtiofs`, with `forwardAgent: false` and `sshConfig: false`.
-- **Sysbox CE + Fail-Closed AuthZ guardrails**: Sysbox CE (`sysbox-runc`) is enforced as the default runtime. Inside the VM, `aspis-authz` runs under an unprivileged `aspis-authz` account using a **default-deny Docker Engine API route allowlist** (blocking `/plugins/*`, `/swarm/*`, `/services/*`, `/secrets/*`, `/configs/*`, `/containers/*/commit`, `/containers/*/update`, and unknown routes) and hard-blocks:
+- **Sysbox CE + Fail-Closed AuthZ guardrails**: Sysbox CE (`sysbox-runc`) is enforced as the default runtime. Inside the VM, `aspis-authz` runs under an unprivileged `aspis-authz` account (with only `CAP_DAC_READ_SEARCH` so it can read-only inspect `0700` developer directories inside `~/workspace`) using a **default-deny Docker Engine API route allowlist** (blocking `/plugins/*`, `/swarm/*`, `/services/*`, `/secrets/*`, `/configs/*`, `/containers/*/commit`, `/containers/*/update`, and unknown routes). Sanitized container create payloads (env keys only, no values) are persisted so `POST /containers/{id}/start` and `/restart` re-validate bind mounts and current policy at start time, closing the create-to-start TOCTOU window. `aspis-authz` hard-blocks:
   - `--privileged` containers and privileged `docker exec`
   - Alternate runtimes (`--runtime=runc` or any runtime other than `sysbox-runc`)
   - Host namespaces (`--pid=host`, `--ipc=host`, `--uts=host`, `--net=host`, `--userns=host`, `--cgroupns=host`) and non-bridge network drivers (`host`, `macvlan`, `ipvlan`, `overlay`)
@@ -68,10 +68,14 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 - Both the LaunchDaemon supervisor (`service/aspis-service.py`) and the scheduled Jamf maintenance script (`jamf/check-vm-freshness.sh`) evaluate VM freshness against `MinVMGeneration` and `MaxVMAgeDays`.
 - On scheduled monthly rotation, toolchain upgrade, or an immediate CVE advisory (bumping `MinVMGeneration` in Jamf or passing `--force`), Aspis cleanly deletes and recreates the VM from current stock binaries and base images. Developer source code in `~/workspace` lives on the host and is unaffected.
 
-### 5. MDM Distribution, Tamper Protection & SIEM Alerting
+### 5. MDM Distribution, Carbon Black / osquery Inventory & SIEM Alerting
 
-- **Configuration & integrity**: Distribute `jamf/aspis-policy.mobileconfig` via Jamf Pro forced preferences and protect `/Library/Application Support/Aspis`, `/Library/LaunchDaemons/org.example.colima.aspis.plist`, and `/private/var/db/aspis` with EDR file-integrity and execution rules (e.g., Carbon Black).
-- **Drift inventory**: Deploy `jamf/aspis-inventory.sh` as a Jamf Computer Extension Attribute to report `healthy:gen=<N>:age=<D>d` or drift states (`reader-untrusted`, `policy-unavailable`, `daemon-stopped`, `vm-stale-generation`, `vm-expired`).
+- **Configuration & integrity**: Distribute `jamf/aspis-policy.mobileconfig` via Jamf Pro forced preferences and protect `/Library/Application Support/Aspis`, `/Library/LaunchDaemons/org.example.colima.aspis.plist`, and `/private/var/db/aspis` with Carbon Black file-integrity and execution rules.
+- **Health & inventory via osquery (Carbon Black)**: `service/aspis-service.py` publishes an atomic, secret-free health snapshot to `/private/var/db/aspis-status/status.plist` (and `status.json`), refreshed on every state transition and every 60 seconds while healthy. Use [osquery/aspis-health.conf](osquery/aspis-health.conf) through Carbon Black Live Query / scheduled osquery packs to monitor:
+  - Service status, heartbeat freshness (`updatedAtEpoch`), VM generation, VM age, sizing, and guest/host versions (`plist` table)
+  - Forced Jamf `AspisPolicy` presence (`managed_policies` table)
+  - LaunchDaemon integrity (`launchd` table) and binary SHA-256 integrity (`file` + `hash` tables)
+  - Unmanaged container runtimes running outside `/Library/Application Support/Aspis/toolchain` (`processes` table)
 - **Audit telemetry**: Both `aspis-service.py` and `aspis-authz` emit structured JSONL audit records (without logging environment variable values or secrets) to `/private/var/log/aspis-audit.jsonl` (rotated via `newsyslog`) and mirror `deny`/`error` events to macOS Unified Logging (`aspis-audit`) for SIEM ingestion and SecOps alerting.
 
 ## Repository Layout
@@ -84,7 +88,8 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 | `service/aspis-service.py` | `_aspis` LaunchDaemon supervisor, workspace validator, VM freshness manager, and audit streamer. |
 | `service/socket-relay.py` | Thin peer-authenticated Unix socket relay exposing `/private/var/db/aspis-gateway/docker.sock`. |
 | `service/prepare-vm.sh` | Provisions stock Colima VM with Sysbox CE, `aspis-authz`, BuildKit hardening, and `vm-state.json`. |
-| `jamf/` | Configuration profile, LaunchDaemon plist, activation, VM freshness script, Extension Attribute, and `.pkg` builders. |
+| `jamf/` | Configuration profile, LaunchDaemon plist, activation, VM freshness script, and `.pkg` builders. |
+| `osquery/aspis-health.conf` | Carbon Black / osquery pack for service health, VM age/generation, MDM policy, binary hashes, and unmanaged runtime detection. |
 | `tests/` | Python unit tests for the policy reader, supervisor lifecycle/workspace checks, and socket relay. |
 | `verify.sh` | Local developer & security verification harness (unit tests + optional disposable VM check). |
 

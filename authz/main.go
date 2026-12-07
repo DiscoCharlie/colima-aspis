@@ -27,16 +27,19 @@ const (
 	defaultPolicyPath = "/etc/aspis/policy.json"
 	defaultPluginSock = "/run/docker/plugins/aspis-authz.sock"
 	defaultProxyAddr  = "127.0.0.1:3128"
+	defaultStatePath  = "/var/lib/aspis-authz/containers.json"
 )
 
 var (
 	apiVersionPrefix = regexp.MustCompile(`^/v[0-9]+(?:\.[0-9]+)?`)
 
 	// Strict route allowlist patterns (fail-closed default deny).
-	containerIDPattern     = regexp.MustCompile(`^/containers/[^/]+$`)
+	containerIDPattern     = regexp.MustCompile(`^/containers/([^/]+)$`)
 	containerGetPattern    = regexp.MustCompile(`^/containers/[^/]+/(json|logs|top|stats|changes|archive)$`)
 	containerArchivePath   = regexp.MustCompile(`^/containers/[^/]+/archive$`)
-	containerPostAction    = regexp.MustCompile(`^/containers/[^/]+/(start|stop|restart|kill|pause|unpause|wait|attach|resize|rename)$`)
+	containerStartPattern  = regexp.MustCompile(`^/containers/([^/]+)/(start|restart)$`)
+	containerRenamePattern = regexp.MustCompile(`^/containers/([^/]+)/rename$`)
+	containerPostAction    = regexp.MustCompile(`^/containers/[^/]+/(stop|kill|pause|unpause|wait|attach|resize|rename)$`)
 	containerExecPattern   = regexp.MustCompile(`^/containers/[^/]+/exec$`)
 	execGetPattern         = regexp.MustCompile(`^/exec/[^/]+/json$`)
 	execPostPattern        = regexp.MustCompile(`^/exec/[^/]+/(start|resize)$`)
@@ -72,11 +75,13 @@ type Policy struct {
 }
 
 type authZRequest struct {
-	User           string            `json:"User"`
-	RequestMethod  string            `json:"RequestMethod"`
-	RequestURI     string            `json:"RequestUri"`
-	RequestBody    []byte            `json:"RequestBody"`
-	RequestHeaders map[string]string `json:"RequestHeaders"`
+	User               string            `json:"User"`
+	RequestMethod      string            `json:"RequestMethod"`
+	RequestURI         string            `json:"RequestUri"`
+	RequestBody        []byte            `json:"RequestBody"`
+	RequestHeaders     map[string]string `json:"RequestHeaders"`
+	ResponseBody       []byte            `json:"ResponseBody"`
+	ResponseStatusCode int               `json:"ResponseStatusCode"`
 }
 
 type authZResponse struct {
@@ -172,14 +177,181 @@ func (a *Auditor) Emit(ev auditEvent) {
 	_, _ = a.out.Write(append(data, '\n'))
 }
 
+type containerRecord struct {
+	ID         string          `json:"id"`
+	Name       string          `json:"name,omitempty"`
+	CreateBody json.RawMessage `json:"createBody"`
+}
+
+// ContainerStore tracks sanitized container create payloads (env keys only, no values)
+// so POST /containers/{id}/start and /restart re-validate bind mounts against guest symlinks
+// and current policy, closing the create-to-start TOCTOU window.
+type ContainerStore struct {
+	mu        sync.RWMutex
+	statePath string
+	records   map[string]containerRecord
+}
+
+func NewContainerStore(statePath string) *ContainerStore {
+	s := &ContainerStore{
+		statePath: statePath,
+		records:   make(map[string]containerRecord),
+	}
+	if statePath != "" {
+		if data, err := os.ReadFile(statePath); err == nil {
+			var loaded map[string]containerRecord
+			if json.Unmarshal(data, &loaded) == nil && loaded != nil {
+				s.records = loaded
+			}
+		}
+	}
+	return s
+}
+
+func sanitizeCreateBody(raw []byte) ([]byte, bool) {
+	var cfg containerCreateRequest
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, false
+	}
+	// Strip environment variable values before storing so no secrets are persisted.
+	keysOnly := make([]string, 0, len(cfg.Env))
+	for _, entry := range cfg.Env {
+		if idx := strings.IndexByte(entry, '='); idx >= 0 {
+			keysOnly = append(keysOnly, entry[:idx]+"=")
+		} else {
+			keysOnly = append(keysOnly, entry)
+		}
+	}
+	cfg.Env = keysOnly
+	sanitized, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, false
+	}
+	return sanitized, true
+}
+
+func (s *ContainerStore) persistLocked() {
+	if s.statePath == "" {
+		return
+	}
+	data, err := json.Marshal(s.records)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(s.statePath), 0o700); err != nil {
+		return
+	}
+	tmp := s.statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, s.statePath)
+}
+
+func (s *ContainerStore) Record(id, name string, rawCreateBody []byte) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	name = strings.TrimPrefix(strings.TrimSpace(name), "/")
+	if id == "" {
+		return
+	}
+	sanitized, ok := sanitizeCreateBody(rawCreateBody)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[id] = containerRecord{
+		ID:         id,
+		Name:       name,
+		CreateBody: sanitized,
+	}
+	s.persistLocked()
+}
+
+func (s *ContainerStore) resolveIDLocked(ref string) (string, bool) {
+	clean := strings.TrimPrefix(strings.TrimSpace(ref), "/")
+	if clean == "" {
+		return "", false
+	}
+	lower := strings.ToLower(clean)
+	if _, ok := s.records[lower]; ok {
+		return lower, true
+	}
+	for id, rec := range s.records {
+		if rec.Name != "" && rec.Name == clean {
+			return id, true
+		}
+	}
+	var match string
+	for id := range s.records {
+		if strings.HasPrefix(id, lower) {
+			if match != "" {
+				return "", false // ambiguous prefix
+			}
+			match = id
+		}
+	}
+	return match, match != ""
+}
+
+func (s *ContainerStore) Lookup(ref string) ([]byte, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.resolveIDLocked(ref)
+	if !ok {
+		return nil, false
+	}
+	rec := s.records[id]
+	cp := make([]byte, len(rec.CreateBody))
+	copy(cp, rec.CreateBody)
+	return cp, true
+}
+
+func (s *ContainerStore) Rename(ref, newName string) {
+	newName = strings.TrimPrefix(strings.TrimSpace(newName), "/")
+	if newName == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, ok := s.resolveIDLocked(ref)
+	if !ok {
+		return
+	}
+	rec := s.records[id]
+	rec.Name = newName
+	s.records[id] = rec
+	s.persistLocked()
+}
+
+func (s *ContainerStore) Delete(ref string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, ok := s.resolveIDLocked(ref)
+	if !ok {
+		return
+	}
+	delete(s.records, id)
+	s.persistLocked()
+}
+
 type Engine struct {
 	mu      sync.RWMutex
 	policy  Policy
 	auditor *Auditor
+	store   *ContainerStore
 }
 
 func NewEngine(p Policy, auditor *Auditor) *Engine {
-	return &Engine{policy: normalizePolicy(p), auditor: auditor}
+	return NewEngineWithState(p, auditor, "")
+}
+
+func NewEngineWithState(p Policy, auditor *Auditor, statePath string) *Engine {
+	return &Engine{
+		policy:  normalizePolicy(p),
+		auditor: auditor,
+		store:   NewContainerStore(statePath),
+	}
 }
 
 func normalizePolicy(p Policy) Policy {
@@ -275,6 +447,9 @@ func (e *Engine) Evaluate(req authZRequest) (bool, string, string) {
 		return true, "", ""
 	case (method == http.MethodHead || method == http.MethodPut) && containerArchivePath.MatchString(route):
 		return true, "", ""
+	case method == http.MethodPost && containerStartPattern.MatchString(route):
+		matches := containerStartPattern.FindStringSubmatch(route)
+		return e.evaluateContainerStart(p, matches[1])
 	case method == http.MethodPost && containerPostAction.MatchString(route):
 		return true, "", ""
 	case method == http.MethodPost && containerExecPattern.MatchString(route):
@@ -345,6 +520,42 @@ func (e *Engine) Evaluate(req authZRequest) (bool, string, string) {
 	// Fail closed: reject plugins, swarm, services, secrets, configs, container commit/update, and unknown routes.
 	default:
 		return false, "route_denied", fmt.Sprintf("aspis: Docker API route %s %s is not permitted by policy", method, route)
+	}
+}
+
+func (e *Engine) evaluateContainerStart(p Policy, ref string) (bool, string, string) {
+	savedBody, ok := e.store.Lookup(ref)
+	if !ok {
+		return false, "untracked_container_start", "aspis: cannot start untracked container; recreate it through the managed endpoint"
+	}
+	return evaluateContainerCreate(p, savedBody)
+}
+
+func (e *Engine) HandleResponse(req authZRequest) {
+	if req.ResponseStatusCode < 200 || req.ResponseStatusCode >= 300 {
+		return
+	}
+	method := strings.ToUpper(strings.TrimSpace(req.RequestMethod))
+	parsed, err := url.ParseRequestURI(req.RequestURI)
+	if err != nil {
+		return
+	}
+	route := stripAPIVersion(parsed.Path)
+
+	switch {
+	case method == http.MethodPost && route == "/containers/create":
+		var resp struct {
+			ID string `json:"Id"`
+		}
+		if err := json.Unmarshal(req.ResponseBody, &resp); err == nil && resp.ID != "" {
+			e.store.Record(resp.ID, parsed.Query().Get("name"), req.RequestBody)
+		}
+	case method == http.MethodPost && containerRenamePattern.MatchString(route):
+		matches := containerRenamePattern.FindStringSubmatch(route)
+		e.store.Rename(matches[1], parsed.Query().Get("name"))
+	case method == http.MethodDelete && containerIDPattern.MatchString(route):
+		matches := containerIDPattern.FindStringSubmatch(route)
+		e.store.Delete(matches[1])
 	}
 }
 
@@ -846,6 +1057,10 @@ func (e *Engine) authZHandler() http.Handler {
 		writeAuthZ(w, authZResponse{Allow: allow, Msg: msg})
 	})
 	mux.HandleFunc("/AuthZPlugin.AuthZRes", func(w http.ResponseWriter, r *http.Request) {
+		var req authZRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err == nil {
+			e.HandleResponse(req)
+		}
 		writeAuthZ(w, authZResponse{Allow: true})
 	})
 	return mux
@@ -856,6 +1071,7 @@ func shouldAuditAllow(method, route string) bool {
 		return false
 	}
 	return route == "/containers/create" ||
+		containerStartPattern.MatchString(route) ||
 		route == "/images/create" ||
 		route == "/images/load" ||
 		route == "/volumes/create" ||
@@ -978,6 +1194,7 @@ func main() {
 	policyPath := flag.String("policy", defaultPolicyPath, "Path to normalized Aspis policy JSON")
 	socketPath := flag.String("socket", defaultPluginSock, "Unix socket path for Docker AuthZ plugin")
 	proxyAddr := flag.String("proxy-addr", defaultProxyAddr, "Loopback listen address for daemon-only CONNECT proxy")
+	statePath := flag.String("state", defaultStatePath, "Path to persisted sanitized container store")
 	flag.Parse()
 
 	auditor := NewAuditor(os.Stdout)
@@ -993,7 +1210,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	engine := NewEngine(policy, auditor)
+	engine := NewEngineWithState(policy, auditor, *statePath)
 
 	if err := os.MkdirAll(path.Dir(*socketPath), 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "aspis-authz: mkdir failed: %v\n", err)

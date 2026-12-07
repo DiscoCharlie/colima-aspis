@@ -103,7 +103,7 @@ case "$colima_version" in "colima version ${COLIMA_VERSION}"*) ;; *) printf '%s\
 case "$docker_version" in "Docker version ${DOCKER_CLI_VERSION},"*) ;; *) printf '%s\n' "$docker_version" >&2; exit 1 ;; esac
 [ "$python_version" = "Python ${PYTHON_VERSION}" ]
 
-isolated_tool "$app/bin/python3" -I -c 'import ctypes, fcntl, grp, hashlib, json, pathlib, pwd, select, socket, stat, subprocess, sys; assert pathlib.Path(sys.prefix).samefile(sys.argv[1])' "$app/python"
+isolated_tool "$app/bin/python3" -I -c 'import ctypes, fcntl, grp, hashlib, json, pathlib, plistlib, pwd, select, socket, stat, subprocess, sys; assert pathlib.Path(sys.prefix).samefile(sys.argv[1])' "$app/python"
 
 # Record build manifest for auditability.
 cat > "$app/share/toolchain-manifest.json" <<JSON

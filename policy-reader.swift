@@ -46,6 +46,9 @@ let allowedPolicyKeys: Set<String> = [
     "DeniedEnvPatterns",
     "MinVMGeneration",
     "MaxVMAgeDays",
+    "VMCpus",
+    "VMMemoryGiB",
+    "VMDiskGiB",
     "AllowImageLoad",
     "AllowLegacyBuild",
     "AllowBuildSecrets",
@@ -221,6 +224,14 @@ func samplePolicyDictionary(from profilePath: String) -> Any {
     }
 }
 
+func parseOptionalInt(_ policy: [String: Any], key: String, defaultValue: Int, range: ClosedRange<Int>) -> Int {
+    guard let raw = policy[key] else { return defaultValue }
+    guard let parsed = isStrictInteger(raw), range.contains(parsed) else {
+        reject("\(policyKey).\(key) must be an integer between \(range.lowerBound) and \(range.upperBound).")
+    }
+    return parsed
+}
+
 func parseOptionalBool(_ policy: [String: Any], key: String) -> Bool {
     guard let raw = policy[key] else { return false }
     guard let parsed = isStrictBool(raw) else {
@@ -257,6 +268,9 @@ func writeNormalizedPolicy(_ value: Any?) {
     let allowImageLoad = parseOptionalBool(policy, key: "AllowImageLoad")
     let allowLegacyBuild = parseOptionalBool(policy, key: "AllowLegacyBuild")
     let allowBuildSecrets = parseOptionalBool(policy, key: "AllowBuildSecrets")
+    let vmCpus = parseOptionalInt(policy, key: "VMCpus", defaultValue: 4, range: 2...16)
+    let vmMemoryGiB = parseOptionalInt(policy, key: "VMMemoryGiB", defaultValue: 8, range: 2...64)
+    let vmDiskGiB = parseOptionalInt(policy, key: "VMDiskGiB", defaultValue: 60, range: 20...256)
 
     guard !proxyHosts.isEmpty else {
         reject("DaemonProxyHosts is required so BuildKit FROM pulls cannot bypass AllowedPullRegistries.")
@@ -279,6 +293,9 @@ func writeNormalizedPolicy(_ value: Any?) {
         "deniedEnvPatterns": deniedEnvs,
         "minVMGeneration": minVMGen,
         "maxVMAgeDays": maxVMAgeDays,
+        "vmCpus": vmCpus,
+        "vmMemoryGiB": vmMemoryGiB,
+        "vmDiskGiB": vmDiskGiB,
         "allowImageLoad": allowImageLoad,
         "allowLegacyBuild": allowLegacyBuild,
         "allowBuildSecrets": allowBuildSecrets,

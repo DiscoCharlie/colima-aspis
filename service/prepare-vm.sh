@@ -31,6 +31,10 @@ sysbox_deb="sysbox-ce_${sysbox_version}.linux_arm64.deb"
 sysbox_sha256='b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9'
 prestaged_sysbox="$source_dir/toolchain/share/sysbox/$sysbox_deb"
 
+vm_cpus=${ASPIS_VM_CPUS:-4}
+vm_memory_gib=${ASPIS_VM_MEMORY_GIB:-8}
+vm_disk_gib=${ASPIS_VM_DISK_GIB:-60}
+
 guest() { colima ssh --profile aspis -- "$@"; }
 
 write_colima_config() {
@@ -40,9 +44,9 @@ write_colima_config() {
 arch: aarch64
 vmType: vz
 mountType: virtiofs
-cpu: 4
-memory: 8
-disk: 60
+cpu: $vm_cpus
+memory: $vm_memory_gib
+disk: $vm_disk_gib
 rootDisk: 20
 runtime: docker
 autoActivate: false
@@ -113,6 +117,8 @@ guest sudo sh -c 'cat > /usr/local/bin/aspis-authz.new && chown root:root /usr/l
 guest sudo sh -c 'cat > /etc/aspis/policy.json.new && chown root:aspis-authz /etc/aspis/policy.json.new && chmod 0640 /etc/aspis/policy.json.new && mv /etc/aspis/policy.json.new /etc/aspis/policy.json' < "$policy_json"
 
 # Install systemd unit for aspis-authz (starts before docker.service under unprivileged account).
+# CAP_DAC_READ_SEARCH allows read-only lstat/symlink inspection of 0700 directories inside
+# ~/workspace without granting root privileges or write access.
 guest sudo tee /etc/systemd/system/aspis-authz.service > /dev/null <<'UNIT'
 [Unit]
 Description=Aspis Docker Engine Authorization Plugin
@@ -123,12 +129,16 @@ After=local-fs.target network-online.target
 Type=simple
 User=aspis-authz
 Group=aspis-authz
-ExecStart=/usr/local/bin/aspis-authz -policy /etc/aspis/policy.json -socket /run/docker/plugins/aspis-authz.sock -proxy-addr 127.0.0.1:3128
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+StateDirectory=aspis-authz
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/aspis-authz -policy /etc/aspis/policy.json -socket /run/docker/plugins/aspis-authz.sock -proxy-addr 127.0.0.1:3128 -state /var/lib/aspis-authz/containers.json
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/run/docker/plugins
+ReadWritePaths=/run/docker/plugins /var/lib/aspis-authz
 StandardOutput=journal
 StandardError=journal
 
@@ -300,11 +310,11 @@ if [ -f "$vm_state_out" ]; then
     fi
 fi
 
-python3 - "$vm_state_out" "$vm_generation" "$toolchain_fp" "$workspace_root" "$created_at" "$colima_ver" "$lima_ver" "$docker_ver" "$sysbox_ver" <<'PY'
+python3 - "$vm_state_out" "$vm_generation" "$toolchain_fp" "$workspace_root" "$created_at" "$colima_ver" "$lima_ver" "$docker_ver" "$sysbox_ver" "$vm_cpus" "$vm_memory_gib" "$vm_disk_gib" <<'PY'
 import json, sys
 from pathlib import Path
 
-out, gen, fp, ws, created, colima_v, lima_v, docker_v, sysbox_v = sys.argv[1:]
+out, gen, fp, ws, created, colima_v, lima_v, docker_v, sysbox_v, cpus, mem_gib, disk_gib = sys.argv[1:]
 payload = {
     "vmGeneration": int(gen),
     "toolchainFingerprint": fp,
@@ -314,6 +324,9 @@ payload = {
     "limaVersion": lima_v,
     "dockerVersion": docker_v,
     "sysboxVersion": sysbox_v,
+    "vmCpus": int(cpus),
+    "vmMemoryGiB": int(mem_gib),
+    "vmDiskGiB": int(disk_gib),
 }
 tmp = Path(out + ".new")
 tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")

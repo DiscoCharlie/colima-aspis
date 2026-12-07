@@ -61,6 +61,7 @@ create_private_directory() {
 create_private_directory /private/var/db/aspis 700 "$primary_gid"
 create_private_directory /private/var/db/aspis/home 700 "$primary_gid"
 create_private_directory /private/var/db/aspis-gateway 750 "$client_gid"
+create_private_directory /private/var/db/aspis-status 755 0
 
 # Verify forced policy is readable as _aspis and extract WorkspaceSubpath.
 policy_json=$(/usr/bin/sudo -n -u _aspis /usr/bin/env -i HOME=/private/var/db/aspis/home PATH=/usr/bin:/bin \

@@ -13,10 +13,13 @@ printf '==> Validating Jamf configuration profile and LaunchDaemon plist\n'
 
 printf '==> Checking shell script syntax\n'
 for script in service/prepare-vm.sh jamf/activate-service.sh jamf/check-vm-freshness.sh \
-    jamf/aspis-inventory.sh jamf/build-policy-reader-pkg.sh jamf/build-toolchain-pkg.sh \
+    jamf/build-policy-reader-pkg.sh jamf/build-toolchain-pkg.sh \
     jamf/build-service-pkg.sh verify.sh; do
     /bin/sh -n "$script"
 done
+
+printf '==> Validating osquery health pack JSON\n'
+python3 -c 'import json; d=json.load(open("osquery/aspis-health.conf")); assert d.get("platform")=="darwin" and len(d.get("queries",{}))>=5'
 
 printf '==> Validating policy-reader.swift against sample profile\n'
 swift policy-reader.swift --validate-profile jamf/aspis-policy.mobileconfig > /dev/null
