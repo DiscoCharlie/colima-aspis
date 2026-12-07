@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -112,6 +113,8 @@ type hostConfig struct {
 	DeviceCgroupRules []string          `json:"DeviceCgroupRules"`
 	CapAdd            []string          `json:"CapAdd"`
 	SecurityOpt       []string          `json:"SecurityOpt"`
+	MaskedPaths       *[]string         `json:"MaskedPaths,omitempty"`
+	ReadonlyPaths     *[]string         `json:"ReadonlyPaths,omitempty"`
 }
 
 type mountSpec struct {
@@ -336,10 +339,59 @@ func (s *ContainerStore) Delete(ref string) {
 }
 
 type Engine struct {
-	mu      sync.RWMutex
-	policy  Policy
-	auditor *Auditor
-	store   *ContainerStore
+	mu          sync.RWMutex
+	policy      Policy
+	auditor     *Auditor
+	store       *ContainerStore
+	resolveIPs  func(ctx context.Context, host string) ([]net.IP, error)
+	hostGateway net.IP
+}
+
+func defaultResolveIPs(ctx context.Context, host string) ([]net.IP, error) {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	return ips, nil
+}
+
+// detectDefaultGatewayIP reads the Linux IPv4 default gateway from /proc/net/route.
+func detectDefaultGatewayIP() net.IP {
+	data, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(data), "\n")[1:] {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[1] != "00000000" {
+			continue
+		}
+		gwHex, err := strconv.ParseUint(fields[2], 16, 32)
+		if err != nil {
+			continue
+		}
+		// /proc/net/route encodes IPv4 addresses in host (little-endian on arm64/amd64) byte order.
+		return net.IPv4(byte(gwHex), byte(gwHex>>8), byte(gwHex>>16), byte(gwHex>>24))
+	}
+	return nil
+}
+
+func isDisallowedProxyIP(ip, hostGateway net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if hostGateway != nil && ip.Equal(hostGateway) {
+		return true
+	}
+	return false
 }
 
 func NewEngine(p Policy, auditor *Auditor) *Engine {
@@ -348,9 +400,11 @@ func NewEngine(p Policy, auditor *Auditor) *Engine {
 
 func NewEngineWithState(p Policy, auditor *Auditor, statePath string) *Engine {
 	return &Engine{
-		policy:  normalizePolicy(p),
-		auditor: auditor,
-		store:   NewContainerStore(statePath),
+		policy:      normalizePolicy(p),
+		auditor:     auditor,
+		store:       NewContainerStore(statePath),
+		resolveIPs:  defaultResolveIPs,
+		hostGateway: detectDefaultGatewayIP(),
 	}
 }
 
@@ -449,7 +503,11 @@ func (e *Engine) Evaluate(req authZRequest) (bool, string, string) {
 		return true, "", ""
 	case method == http.MethodPost && containerStartPattern.MatchString(route):
 		matches := containerStartPattern.FindStringSubmatch(route)
-		return e.evaluateContainerStart(p, matches[1])
+		ref, err := url.PathUnescape(matches[1])
+		if err != nil || ref == "" {
+			return false, "invalid_container_ref", "aspis: invalid container reference"
+		}
+		return e.evaluateContainerStart(p, ref)
 	case method == http.MethodPost && containerPostAction.MatchString(route):
 		return true, "", ""
 	case method == http.MethodPost && containerExecPattern.MatchString(route):
@@ -552,10 +610,23 @@ func (e *Engine) HandleResponse(req authZRequest) {
 		}
 	case method == http.MethodPost && containerRenamePattern.MatchString(route):
 		matches := containerRenamePattern.FindStringSubmatch(route)
-		e.store.Rename(matches[1], parsed.Query().Get("name"))
+		if ref, err := url.PathUnescape(matches[1]); err == nil && ref != "" {
+			e.store.Rename(ref, parsed.Query().Get("name"))
+		}
 	case method == http.MethodDelete && containerIDPattern.MatchString(route):
 		matches := containerIDPattern.FindStringSubmatch(route)
-		e.store.Delete(matches[1])
+		if ref, err := url.PathUnescape(matches[1]); err == nil && ref != "" {
+			e.store.Delete(ref)
+		}
+	case method == http.MethodPost && route == "/containers/prune":
+		var resp struct {
+			ContainersDeleted []string `json:"ContainersDeleted"`
+		}
+		if err := json.Unmarshal(req.ResponseBody, &resp); err == nil {
+			for _, id := range resp.ContainersDeleted {
+				e.store.Delete(id)
+			}
+		}
 	}
 }
 
@@ -625,6 +696,10 @@ func evaluateContainerCreate(p Policy, body []byte) (bool, string, string) {
 
 	if len(hc.CapAdd) > 0 {
 		return false, "disallowed_capability", "aspis: adding Linux capabilities (CapAdd) is prohibited"
+	}
+
+	if hc.MaskedPaths != nil || hc.ReadonlyPaths != nil {
+		return false, "disallowed_path_override", "aspis: overriding MaskedPaths or ReadonlyPaths is prohibited"
 	}
 
 	for _, opt := range hc.SecurityOpt {
@@ -1129,7 +1204,41 @@ func (e *Engine) daemonProxyHandler() http.Handler {
 			return
 		}
 
-		upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 15*time.Second)
+		resolveCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		ips, err := e.resolveIPs(resolveCtx, host)
+		cancel()
+		if err != nil || len(ips) == 0 {
+			e.auditor.Emit(auditEvent{
+				Component: "daemon-proxy",
+				Event:     "proxy_connect",
+				Decision:  "error",
+				Reason:    "upstream_dns_failed",
+				Target:    host,
+			})
+			http.Error(w, "aspis: upstream DNS resolution failed", http.StatusBadGateway)
+			return
+		}
+
+		// Reject if any resolved address targets loopback, link-local, multicast, or the VM host gateway.
+		var targetIP net.IP
+		for _, ip := range ips {
+			if isDisallowedProxyIP(ip, e.hostGateway) {
+				e.auditor.Emit(auditEvent{
+					Component: "daemon-proxy",
+					Event:     "proxy_connect",
+					Decision:  "deny",
+					Reason:    "disallowed_proxy_ip",
+					Target:    host,
+				})
+				http.Error(w, "aspis: resolved proxy IP is prohibited", http.StatusForbidden)
+				return
+			}
+			if targetIP == nil {
+				targetIP = ip
+			}
+		}
+
+		upstream, err := net.DialTimeout("tcp", net.JoinHostPort(targetIP.String(), port), 15*time.Second)
 		if err != nil {
 			e.auditor.Emit(auditEvent{
 				Component: "daemon-proxy",

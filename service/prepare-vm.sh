@@ -161,12 +161,19 @@ resolver_file=/etc/resolv.conf
 if [ -r /run/systemd/resolve/resolv.conf ]; then
     resolver_file=/run/systemd/resolve/resolv.conf
 fi
-resolver=$(awk "\$1 == \"nameserver\" && \$2 ~ /^[0-9.]+$/ && \$2 !~ /^127\./ {print \$2; exit}" "$resolver_file")
-[ -n "$resolver" ] || resolver="$host_gateway"
-if [ "$resolver" = "$host_gateway" ]; then
-    dns_rule="meta l4proto { udp, tcp } ip daddr $host_gateway th dport 53 accept"
+dns_ips=$(
+    {
+        printf "%s\n" "$host_gateway"
+        awk "\$1 == \"nameserver\" && \$2 ~ /^[0-9]+(\.[0-9]+){3}\$/ && \$2 !~ /^127\./ {print \$2}" "$resolver_file"
+    } | sort -u
+)
+dns_count=$(printf "%s\n" "$dns_ips" | grep -c .)
+if [ "$dns_count" -eq 1 ]; then
+    dns_target=$(printf "%s\n" "$dns_ips" | head -n 1)
+    dns_rule="meta l4proto { udp, tcp } ip daddr $dns_target th dport 53 accept"
 else
-    dns_rule="meta l4proto { udp, tcp } ip daddr { $host_gateway, $resolver } th dport 53 accept"
+    dns_list=$(printf "%s\n" "$dns_ips" | paste -sd "," - | sed "s/,/, /g")
+    dns_rule="meta l4proto { udp, tcp } ip daddr { $dns_list } th dport 53 accept"
 fi
 
 cat > /etc/aspis/egress-guard.nft <<RULES

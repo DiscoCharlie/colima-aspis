@@ -93,6 +93,23 @@ class ManagedServiceTests(unittest.TestCase):
         self.assertTrue(stale)
         self.assertEqual(reason, "workspace_changed")
 
+        # Disk shrink triggers clean VM recreation instead of failing colima start.
+        state_with_disk = dict(base_state, vmDiskGiB=80)
+        shrink_policy = dict(policy, vmDiskGiB=60)
+        stale, reason = aspis_service.evaluate_vm_freshness(
+            state_with_disk, shrink_policy, "/Users/alice/workspace", "abcd1234", now=now
+        )
+        self.assertTrue(stale)
+        self.assertEqual(reason, "vm_disk_shrink_recreate")
+
+        # Disk growth does not require recreation.
+        grow_policy = dict(policy, vmDiskGiB=100)
+        stale, reason = aspis_service.evaluate_vm_freshness(
+            state_with_disk, grow_policy, "/Users/alice/workspace", "abcd1234", now=now
+        )
+        self.assertFalse(stale)
+        self.assertEqual(reason, "fresh")
+
     def test_effective_vm_resources_clamps_to_host_limits(self):
         # Small 8-core / 16 GiB Mac requesting 8 CPUs and 16 GiB RAM gets clamped safely.
         cpus, mem, disk = aspis_service.effective_vm_resources(

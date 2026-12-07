@@ -124,44 +124,51 @@ def pump_bidirectional(client_sock, upstream_sock, stop_event):
                 pass
 
 
-def handle_client(client_sock, upstream_path, authorizer, stop_event):
-    if authorizer is not None:
-        allowed, peer_uid = authorizer.authorize(client_sock)
-        if not allowed:
-            emit_audit("socket_connect", "deny", reason="unauthorized_peer", peer_uid=peer_uid)
+def handle_client(client_sock, upstream_path, authorizer, stop_event, conn_sem=None):
+    try:
+        if authorizer is not None:
+            allowed, peer_uid = authorizer.authorize(client_sock)
+            if not allowed:
+                emit_audit("socket_connect", "deny", reason="unauthorized_peer", peer_uid=peer_uid)
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                return
+
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            upstream.settimeout(10.0)
+            upstream.connect(str(upstream_path))
+            upstream.settimeout(None)
+        except OSError:
+            emit_audit("socket_connect", "error", reason="upstream_unavailable")
             try:
                 client_sock.close()
             except OSError:
                 pass
+            try:
+                upstream.close()
+            except OSError:
+                pass
             return
 
-    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        upstream.settimeout(10.0)
-        upstream.connect(str(upstream_path))
-        upstream.settimeout(None)
-    except OSError:
-        emit_audit("socket_connect", "error", reason="upstream_unavailable")
-        try:
-            client_sock.close()
-        except OSError:
-            pass
-        try:
-            upstream.close()
-        except OSError:
-            pass
-        return
-
-    pump_bidirectional(client_sock, upstream, stop_event)
+        pump_bidirectional(client_sock, upstream, stop_event)
+    finally:
+        if conn_sem is not None:
+            conn_sem.release()
 
 
-def serve(listen_path, upstream_path, socket_gid=None, stop_event=None):
+def serve(listen_path, upstream_path, socket_gid=None, stop_event=None, max_connections=128):
     listen = Path(listen_path)
     upstream = Path(upstream_path)
     if stop_event is None:
         stop_event = threading.Event()
+    if max_connections < 1:
+        raise ValueError("max_connections must be >= 1")
 
     authorizer = DarwinPeerAuthorizer(socket_gid) if socket_gid is not None else None
+    conn_sem = threading.BoundedSemaphore(max_connections)
 
     if listen.exists() or listen.is_symlink():
         info = listen.lstat()
@@ -196,9 +203,17 @@ def serve(listen_path, upstream_path, socket_gid=None, stop_event=None):
                 continue
             except OSError:
                 break
+            if not conn_sem.acquire(blocking=False):
+                emit_audit("socket_connect", "deny", reason="connection_limit_reached")
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                workers = [t for t in workers if t.is_alive()]
+                continue
             worker = threading.Thread(
                 target=handle_client,
-                args=(client_sock, upstream, authorizer, stop_event),
+                args=(client_sock, upstream, authorizer, stop_event, conn_sem),
                 daemon=True,
             )
             worker.start()
@@ -221,6 +236,7 @@ def main():
     parser.add_argument("listen_socket", help="Frontend Unix socket path exposed to developers")
     parser.add_argument("upstream_socket", help="Private Colima Docker Unix socket path")
     parser.add_argument("--socket-gid", type=int, default=None, help="Authorized macOS group GID")
+    parser.add_argument("--max-connections", type=int, default=128, help="Maximum concurrent client connections")
     args = parser.parse_args()
 
     stop_event = threading.Event()
@@ -230,7 +246,13 @@ def main():
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    serve(args.listen_socket, args.upstream_socket, socket_gid=args.socket_gid, stop_event=stop_event)
+    serve(
+        args.listen_socket,
+        args.upstream_socket,
+        socket_gid=args.socket_gid,
+        stop_event=stop_event,
+        max_connections=args.max_connections,
+    )
 
 
 if __name__ == "__main__":

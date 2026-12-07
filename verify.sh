@@ -19,7 +19,7 @@ for script in service/prepare-vm.sh jamf/activate-service.sh jamf/check-vm-fresh
 done
 
 printf '==> Validating osquery health pack JSON\n'
-python3 -c 'import json; d=json.load(open("osquery/aspis-health.conf")); assert d.get("platform")=="darwin" and len(d.get("queries",{}))>=5'
+python3 -c 'import json; d=json.load(open("osquery/aspis-health.conf")); q=d.get("queries",{}); assert d.get("platform")=="darwin" and len(q)>=5 and "status IS NULL" in q["aspis_health_alert"]["query"]'
 
 printf '==> Validating policy-reader.swift against sample profile\n'
 swift policy-reader.swift --validate-profile jamf/aspis-policy.mobileconfig > /dev/null

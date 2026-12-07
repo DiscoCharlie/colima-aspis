@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -154,6 +156,8 @@ func TestRuntimeEscapeControlsDenied(t *testing.T) {
 		{"host userns", map[string]any{"UsernsMode": "host"}, "host_namespace"},
 		{"host device", map[string]any{"Devices": []map[string]string{{"PathOnHost": "/dev/kmsg"}}}, "host_device"},
 		{"cap add", map[string]any{"CapAdd": []string{"SYS_ADMIN"}}, "disallowed_capability"},
+		{"masked paths empty unmask", map[string]any{"MaskedPaths": []string{}}, "disallowed_path_override"},
+		{"readonly paths empty override", map[string]any{"ReadonlyPaths": []string{}}, "disallowed_path_override"},
 		{"seccomp unconfined", map[string]any{"SecurityOpt": []string{"seccomp=unconfined"}}, "disallowed_security_opt"},
 		{"docker.sock bind", map[string]any{"Binds": []string{"/var/run/docker.sock:/var/run/docker.sock"}}, "docker_socket_mount"},
 		{"home mount", map[string]any{"Binds": []string{filepath.Dir(ws) + ":/host"}}, "disallowed_mount"},
@@ -404,12 +408,27 @@ func TestCreateToStartTOCTOU(t *testing.T) {
 		RequestURI:         "/v1.47/containers/renamed-app",
 		ResponseStatusCode: http.StatusNoContent,
 	})
+	// Prune removes deleted containers from ContainerStore.
+	cid2 := "aaaa222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+	eng2.HandleResponse(authZRequest{
+		RequestMethod:      http.MethodPost,
+		RequestURI:         "/v1.47/containers/create?name=prune-me",
+		RequestBody:        createReq.RequestBody,
+		ResponseBody:       []byte(`{"Id":"` + cid2 + `"}`),
+		ResponseStatusCode: http.StatusCreated,
+	})
+	eng2.HandleResponse(authZRequest{
+		RequestMethod:      http.MethodPost,
+		RequestURI:         "/v1.47/containers/prune",
+		ResponseBody:       []byte(`{"ContainersDeleted":["` + cid2 + `"]}`),
+		ResponseStatusCode: http.StatusOK,
+	})
 	allow, reason, _ = eng2.Evaluate(authZRequest{
 		RequestMethod: http.MethodPost,
-		RequestURI:    "/v1.47/containers/renamed-app/start",
+		RequestURI:    "/v1.47/containers/prune-me/start",
 	})
 	if allow || reason != "untracked_container_start" {
-		t.Fatalf("expected untracked_container_start after delete, got allow=%v reason=%q", allow, reason)
+		t.Fatalf("expected untracked_container_start after prune, got allow=%v reason=%q", allow, reason)
 	}
 }
 
@@ -581,6 +600,23 @@ func TestDaemonProxyAllowAndDeny(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for non-CONNECT method, got %d", rec.Code)
+	}
+
+	// DNS rebinding / SSRF protection: approved hostname resolving to loopback, link-local,
+	// multicast, or the VM host gateway must be denied with 403.
+	eng.hostGateway = net.ParseIP("192.168.5.2")
+	for _, badIP := range []string{"127.0.0.1", "::1", "169.254.169.254", "fe80::1", "224.0.0.1", "192.168.5.2"} {
+		ip := net.ParseIP(badIP)
+		eng.resolveIPs = func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{ip}, nil
+		}
+		req := httptest.NewRequest(http.MethodConnect, "https://123456789012.dkr.ecr.eu-west-1.amazonaws.com:443", nil)
+		req.Host = "123456789012.dkr.ecr.eu-west-1.amazonaws.com:443"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when approved host resolves to %s, got %d", badIP, rec.Code)
+		}
 	}
 }
 

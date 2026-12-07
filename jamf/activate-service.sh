@@ -86,7 +86,22 @@ fi
 [ -d "$workspace_root" ] && [ ! -L "$workspace_root" ] || fail "workspace path must be a real directory: $workspace_root"
 /usr/sbin/chown "$dev_user:aspis-docker" "$workspace_root"
 /bin/chmod 0770 "$workspace_root"
-/bin/chmod +a "group:aspis-docker allow list,add_file,search,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit" "$workspace_root" 2>/dev/null || true
+
+# On CIS-hardened Macs where $HOME is 0700, grant traverse-only (search) permission
+# to aspis-docker without granting read or list access to $HOME.
+home_mode=$(/usr/bin/stat -f '%Lp' "$dev_home" 2>/dev/null || printf '755')
+case "$home_mode" in
+    *00|*0|*4)
+        if ! /bin/ls -lde "$dev_home" 2>/dev/null | /usr/bin/grep -q 'group:aspis-docker allow search'; then
+            /bin/chmod +a "group:aspis-docker allow search" "$dev_home" 2>/dev/null || true
+        fi
+        ;;
+esac
+
+# Apply inherited workspace ACL idempotently (avoid duplicating ACEs on re-run).
+if ! /bin/ls -lde "$workspace_root" 2>/dev/null | /usr/bin/grep -q 'group:aspis-docker allow '; then
+    /bin/chmod +a "group:aspis-docker allow list,add_file,search,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,directory_inherit" "$workspace_root" 2>/dev/null || true
+fi
 
 printf '%s\n' "$workspace_root" > /private/var/db/aspis/workspace-root
 /usr/sbin/chown _aspis:"$primary_gid" /private/var/db/aspis/workspace-root

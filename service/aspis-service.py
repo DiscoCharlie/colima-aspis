@@ -247,6 +247,11 @@ def evaluate_vm_freshness(vm_state, policy, expected_workspace, expected_fingerp
     if not isinstance(current_gen, int) or current_gen < min_gen:
         return True, "vm_generation_outdated"
 
+    current_disk = vm_state.get("vmDiskGiB")
+    requested_disk = policy.get("vmDiskGiB")
+    if isinstance(current_disk, int) and isinstance(requested_disk, int) and requested_disk < current_disk:
+        return True, "vm_disk_shrink_recreate"
+
     created_raw = vm_state.get("createdAt")
     if not isinstance(created_raw, str):
         return True, "vm_created_at_missing"
@@ -444,6 +449,36 @@ def stream_process_lines(proc, audit):
         audit.write_raw_line(line)
 
 
+def start_journal_stream(env, audit):
+    """Start streaming guest aspis-authz JSONL decisions into the host audit log."""
+    proc = subprocess.Popen(
+        [
+            str(COLIMA),
+            "ssh",
+            "--profile",
+            PROFILE,
+            "--",
+            "journalctl",
+            "-u",
+            "aspis-authz",
+            "-f",
+            "-n",
+            "0",
+            "-o",
+            "cat",
+            "--no-pager",
+        ],
+        env=env,
+        cwd=STATE,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    threading.Thread(target=stream_process_lines, args=(proc, audit), daemon=True).start()
+    return proc
+
+
 def delete_stale_vm(env, audit, reason):
     audit.emit("vm_recreate", "info", reason=reason)
     subprocess.run(
@@ -529,16 +564,7 @@ def serve(env, gid, audit):
             raise ValueError("forced policy changed during VM startup")
 
         # Stream guest aspis-authz JSONL decisions to the host audit log.
-        journal_proc = subprocess.Popen(
-            [str(COLIMA), "ssh", "--profile", PROFILE, "--", "journalctl", "-u", "aspis-authz", "-f", "-n", "0", "-o", "cat", "--no-pager"],
-            env=env,
-            cwd=STATE,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        threading.Thread(target=stream_process_lines, args=(journal_proc, audit), daemon=True).start()
+        journal_proc = start_journal_stream(env, audit)
 
         relay_cmd = [
             str(TOOLS / "python3"),
@@ -562,10 +588,18 @@ def serve(env, gid, audit):
             announced = False
             deadline = time.monotonic() + 30
             last_heartbeat = 0.0
+            last_journal_restart = 0.0
             try:
                 while not STOP.wait(5):
                     if relay.poll() is not None:
                         raise ValueError("socket relay exited unexpectedly")
+                    if journal_proc is None or journal_proc.poll() is not None:
+                        now_check = time.monotonic()
+                        if now_check - last_journal_restart >= 10.0:
+                            audit.emit("audit_stream", "error", reason="restarting_journal_stream")
+                            terminate(journal_proc)
+                            journal_proc = start_journal_stream(env, audit)
+                            last_journal_restart = now_check
                     if force_marker.exists():
                         write_health_status("recreating", reason="forced_by_mdm", policy=policy, policy_bytes=expected, vm_state=load_vm_state(STATE), vm_stale=True)
                         raise ValueError("VM recreate requested by scheduled maintenance")
