@@ -1,6 +1,6 @@
 # Deploy and Operate Aspis with Jamf Pro and osquery
 
-Jamf Pro distributes the forced `AspisPolicy` configuration profile, signed stock toolchain package, signed service package (including `aspis-policy-reader` and the Linux ARM64 `aspis-authz` binary), and scheduled VM rotation policy. Endpoint monitoring (EDR and osquery) provides file-integrity alerting, unmanaged-runtime detection, and fleet health inventory.
+Jamf Pro distributes the forced `AspisPolicy` configuration profile, signed stock toolchain package, and signed service package (including `aspis-policy-reader` and the Linux ARM64 `aspis-authz` binary). Endpoint monitoring (EDR and osquery) provides file-integrity alerting, unmanaged-runtime detection, and fleet health inventory.
 
 ## 1. Configure and Sign the Forced Policy Profile
 
@@ -15,8 +15,7 @@ Edit [aspis-policy.mobileconfig](aspis-policy.mobileconfig) under domain `org.ex
 | `WorkspaceSubpath` | String | Relative directory under the developer's home mounted into the VM (default `workspace`, never `$HOME`). |
 | `DeniedMountSubpaths` | Array of String | Path segments blocked from bind mounting even if copied inside the workspace (defaults include `.aws`, `.ssh`, `.kube`, `.gnupg`, `.docker`). |
 | `DeniedEnvPatterns` | Array of String | Case-insensitive variable names or glob patterns blocked on container create, `exec`, and legacy `--build-arg`. |
-| `MinVMGeneration` | Integer | Minimum required VM generation. Increment to trigger immediate fleet-wide VM recreation on CVE advisories. |
-| `MaxVMAgeDays` | Integer | Maximum VM age in days before scheduled rotation (e.g., `30`). |
+| `MaxVMAgeDays` | Integer | Optional maximum VM age in days before the supervisor enforces an automatic rebuild backstop (default `30`, bounds `1–365`). |
 | `VMCpus` | Integer | Optional VM vCPU allocation (default `4`, policy bounds `2–16`; host-clamped to `host_cpus - 2`). |
 | `VMMemoryGiB` | Integer | Optional VM RAM in GiB (default `8`, policy bounds `2–64`; host-clamped to 60% of physical Mac RAM). |
 | `VMDiskGiB` | Integer | Optional VM disk in GiB (default `60`, policy bounds `20–256`). |
@@ -72,11 +71,13 @@ Monitor for tampering and runtime bypass alongside the Jamf configuration profil
 - **Unmanaged runtime monitoring & optional blocking**: Configure EDR process monitoring (and the `aspis_unmanaged_runtimes` osquery check) to alert when unmanaged container runtimes (`colima`, `limactl`, `dockerd`, `podman`, Docker Desktop, OrbStack, Rancher Desktop) execute outside `/Library/Application Support/Aspis/toolchain/bin`. For preventive execution blocking, pair with Jamf Restricted Software / Blueprints or Santa.
 - **Fail-closed policy withdrawal**: If the Jamf configuration profile is removed or corrupted, `aspis-service.py` detects the forced-preference loss within 5 seconds, closes `/private/var/db/aspis-gateway/docker.sock`, stops the VM, updates `status.plist` to `policy_unavailable`, and logs an error event.
 
-## 5. Automated VM Patching & Rotation
+## 5. Automated VM Lifecycle & Patching (Jamf Self Service)
 
-- **Routine monthly rotation**: Schedule [check-vm-freshness.sh](check-vm-freshness.sh) in Jamf Pro (e.g., weekly check against `MaxVMAgeDays: 30`). When the VM exceeds `MaxVMAgeDays`, the script writes `/private/var/db/aspis/force-recreate`, causing the supervisor to delete and rebuild the VM cleanly from current stock binaries and base images.
-- **Urgent CVE advisory**: Increment `MinVMGeneration` in the Jamf `AspisPolicy` profile (or run `check-vm-freshness.sh` with Jamf parameter `$4=--force`). Supervisors detect the change automatically and recreate the VM.
-- **Toolchain upgrades**: Stop the daemon (`launchctl bootout system/org.example.colima.aspis`), install the updated `AspisToolchain.pkg` or `AspisService.pkg`, and bootstrap the daemon again. Because `toolchainFingerprint` changes, the supervisor automatically recreates the VM on startup so guest packages and binaries stay aligned.
+- **Jamf Self Service rebuild & deferral countdown**: Publish [self-service-rebuild.sh](self-service-rebuild.sh) (optionally paired with updated `AspisToolchain.pkg` / `AspisService.pkg`) as a Jamf Pro Self Service policy (e.g., **"Rebuild & Update Aspis VM"**) and enable Jamf Pro's native **User Interaction → Allow Deferral** countdown before forced execution. Developers can run it at a convenient time during the Jamf countdown, and Jamf enforces execution once the deferral deadline expires.
+- **What the rebuild does**: [self-service-rebuild.sh](self-service-rebuild.sh) signals `_aspis` to delete the VM, purge Lima's base-image cache, download a fresh guest OS image, apply `apt-get upgrade`, reprovision Sysbox CE + `aspis-authz`, and wait until `status.json` reports `healthy`. Source files in `~/workspace` live on the host and are never touched.
+- **LaunchDaemon age backstop**: Configure `MaxVMAgeDays` in [aspis-policy.mobileconfig](aspis-policy.mobileconfig) (default `30` days). If a VM exceeds `MaxVMAgeDays` without a Self Service rebuild, `aspis-service.py` automatically rebuilds it as a backstop.
+- **Automated upstream toolchain PRs**: `.github/workflows/update-toolchain.yml` runs `scripts/update-toolchain.py` weekly to check new releases of `colima`, `lima`, `docker-cli`, and `sysbox-ce`, verifies SHA-256 digests and `AspisToolchain.pkg` packaging on Apple Silicon, and opens a PR against `toolchain-versions.json`.
+- **Toolchain upgrades**: After merging a toolchain update PR, build and sign the new `AspisToolchain.pkg` and deploy via Jamf Self Service (with deferral countdown) or policy. Because `toolchain-manifest.json` is included in `toolchainFingerprint`, updating any component (including `sysbox-ce` or `docker-cli`) automatically triggers a cache-purged VM rebuild on daemon restart.
 
 ## 6. Fleet Health, Inventory & SIEM Alerting (osquery)
 
@@ -84,7 +85,7 @@ Health and inventory are collected through **osquery** (standalone or via an EDR
 
 - **Supervisor status snapshot**: `aspis-service.py` atomically writes `/private/var/db/aspis-status/status.plist` (and `status.json`, mode `0644`, no secrets) on every state change and every 60 seconds while healthy.
 - **osquery pack**: Import the queries in [../osquery/aspis-health.conf](../osquery/aspis-health.conf) into your scheduled osquery packs or EDR live-query platform:
-  - `aspis_service_health` — full inventory from `status.plist` (`status`, `vmGeneration`, `vmAgeDays`, `vmStale`, `vmCpus`, `vmMemoryGiB`, `policySha256`, `colimaVersion`, `limaVersion`, `dockerVersion`, `sysboxVersion`)
+  - `aspis_service_health` — full inventory from `status.plist` (`status`, `vmAgeDays`, `vmStale`, `vmCpus`, `vmMemoryGiB`, `policySha256`, `colimaVersion`, `limaVersion`, `dockerVersion`, `sysboxVersion`)
   - `aspis_health_alert` — alerts when `status != 'healthy'`, `vmStale = 1`, or `updatedAtEpoch` is older than 5 minutes
   - `aspis_mdm_policy` — confirms forced `org.example.colima.aspis` / `AspisPolicy` via macOS `managed_policies`
   - `aspis_launchd_integrity` — checks `org.example.colima.aspis` in `launchd`

@@ -76,7 +76,6 @@ class PolicyReaderTests(unittest.TestCase):
         self.assertEqual(parsed["version"], 1)
         self.assertEqual(parsed["allowedPushRegistries"], [])
         self.assertEqual(parsed["workspaceSubpath"], "workspace")
-        self.assertEqual(parsed["minVMGeneration"], 1)
         self.assertEqual(parsed["maxVMAgeDays"], 30)
         self.assertEqual(parsed["vmCpus"], 4)
         self.assertEqual(parsed["vmMemoryGiB"], 8)
@@ -85,15 +84,34 @@ class PolicyReaderTests(unittest.TestCase):
         self.assertFalse(parsed["allowLegacyBuild"])
         self.assertFalse(parsed["allowBuildSecrets"])
 
-    def test_rejects_out_of_bounds_vm_sizing(self):
-        for bad_field, bad_val in [("VMCpus", 1), ("VMCpus", 32), ("VMMemoryGiB", 1), ("VMMemoryGiB", 128), ("VMDiskGiB", 10)]:
+    def test_defaults_max_vm_age_days_to_30_when_omitted(self):
+        profile = self.write_profile(
+            {
+                "Version": 1,
+                "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+                "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
+            }
+        )
+        res = self.run_validate(profile)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        parsed = json.loads(res.stdout)
+        self.assertEqual(parsed["maxVMAgeDays"], 30)
+
+    def test_rejects_out_of_bounds_vm_sizing_and_age(self):
+        for bad_field, bad_val in [
+            ("MaxVMAgeDays", 0),
+            ("MaxVMAgeDays", 400),
+            ("VMCpus", 1),
+            ("VMCpus", 32),
+            ("VMMemoryGiB", 1),
+            ("VMMemoryGiB", 128),
+            ("VMDiskGiB", 10),
+        ]:
             profile = self.write_profile(
                 {
                     "Version": 1,
                     "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                     "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
-                    "MinVMGeneration": 1,
-                    "MaxVMAgeDays": 30,
                     bad_field: bad_val,
                 }
             )
@@ -105,8 +123,6 @@ class PolicyReaderTests(unittest.TestCase):
             {
                 "Version": 1,
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
             }
         )
         res = self.run_validate(profile)
@@ -120,8 +136,6 @@ class PolicyReaderTests(unittest.TestCase):
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "AllowLegacyBuild": "yes",
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
             }
         )
         res = self.run_validate(profile)
@@ -134,8 +148,6 @@ class PolicyReaderTests(unittest.TestCase):
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "AllowedPushRegistries": ["docker.io/myteam"],
                 "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
             }
         )
         res = self.run_validate(profile)
@@ -149,8 +161,6 @@ class PolicyReaderTests(unittest.TestCase):
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "WorkspaceSubpath": ".ssh",
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
             }
         )
         res = self.run_validate(profile)
@@ -161,8 +171,7 @@ class PolicyReaderTests(unittest.TestCase):
             {
                 "Version": 1,
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
+                "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
             },
             scope="User",
         )
@@ -175,8 +184,6 @@ class PolicyReaderTests(unittest.TestCase):
                 "Version": 1,
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "DaemonProxyHosts": ["other.example.com"],
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
             }
         )
         res = self.run_validate(profile)
@@ -187,8 +194,7 @@ class PolicyReaderTests(unittest.TestCase):
             {
                 "Version": 1,
                 "AllowedPullRegistries": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
-                "MinVMGeneration": 1,
-                "MaxVMAgeDays": 30,
+                "DaemonProxyHosts": ["123456789012.dkr.ecr.eu-west-1.amazonaws.com"],
                 "UnexpectedKey": True,
             }
         )

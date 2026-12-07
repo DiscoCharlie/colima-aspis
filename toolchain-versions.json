@@ -1,0 +1,29 @@
+{
+  "colima": {
+    "version": "v0.10.3",
+    "url": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-arm64",
+    "sha256": "980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34"
+  },
+  "lima": {
+    "version": "2.2.1",
+    "url": "https://github.com/lima-vm/lima/releases/download/v2.2.1/lima-2.2.1-Darwin-arm64.tar.gz",
+    "sha256": "9e9eacce88f37e185c346bad73aa6136f738d8cdf8c3bb23cd42b071824bc66e"
+  },
+  "dockerCli": {
+    "version": "29.10.1",
+    "url": "https://download.docker.com/mac/static/stable/aarch64/docker-cli_29.10.1.tgz",
+    "sha256": "16bb7878c5bf13dd8c25575bcb0328aec7781200e3442e15ddaa20c14f276be9"
+  },
+  "python": {
+    "version": "3.13.18",
+    "tag": "20261201",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18%2B20261201-aarch64-apple-darwin-install_only.tar.gz",
+    "sha256": "2b0c3a141c5af9ea19383ecfc42fd52158e9ef74cfdaf5a18050534436bf27b1"
+  },
+  "sysbox": {
+    "version": "0.7.2",
+    "filename": "sysbox-ce_0.7.2.linux_arm64.deb",
+    "url": "https://github.com/nestybox/sysbox/releases/download/v0.7.2/sysbox-ce_0.7.2.linux_arm64.deb",
+    "sha256": "b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9"
+  }
+}

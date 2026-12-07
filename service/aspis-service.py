@@ -8,6 +8,7 @@ import json
 import os
 import plistlib
 import pwd
+import shutil
 import signal
 import stat
 import subprocess
@@ -219,11 +220,16 @@ def effective_vm_resources(policy, host_cpus=None, host_memory_gib=None):
     return cpus, memory_gib, disk_gib
 
 
-def toolchain_fingerprint(colima_bin=COLIMA, limactl_bin=LIMACTL, authz_bin=AUTHZ_BIN):
-    """Compute a deterministic fingerprint of the installed stock toolchain and AuthZ binary."""
+def toolchain_fingerprint(
+    colima_bin=COLIMA,
+    limactl_bin=LIMACTL,
+    authz_bin=AUTHZ_BIN,
+    manifest_file=INSTALL / "toolchain/share/toolchain-manifest.json",
+):
+    """Compute a deterministic fingerprint of installed stock binaries, manifest, and AuthZ binary."""
     digest = hashlib.sha256()
-    for binary in (colima_bin, limactl_bin, authz_bin):
-        p = Path(binary)
+    for item in (colima_bin, limactl_bin, authz_bin, manifest_file):
+        p = Path(item)
         digest.update(p.name.encode("utf-8"))
         digest.update(b"\x00")
         if p.is_file():
@@ -232,7 +238,7 @@ def toolchain_fingerprint(colima_bin=COLIMA, limactl_bin=LIMACTL, authz_bin=AUTH
 
 
 def evaluate_vm_freshness(vm_state, policy, expected_workspace, expected_fingerprint, now=None):
-    """Return (needs_recreate, reason) by checking generation, age, workspace, and toolchain."""
+    """Return (needs_recreate, reason) by checking age, workspace, toolchain, and disk."""
     if not isinstance(vm_state, dict):
         return True, "vm_state_missing"
 
@@ -241,11 +247,6 @@ def evaluate_vm_freshness(vm_state, policy, expected_workspace, expected_fingerp
 
     if expected_fingerprint and vm_state.get("toolchainFingerprint") != expected_fingerprint:
         return True, "toolchain_updated"
-
-    current_gen = vm_state.get("vmGeneration")
-    min_gen = policy.get("minVMGeneration", 1)
-    if not isinstance(current_gen, int) or current_gen < min_gen:
-        return True, "vm_generation_outdated"
 
     current_disk = vm_state.get("vmDiskGiB")
     requested_disk = policy.get("vmDiskGiB")
@@ -292,9 +293,7 @@ def write_health_status(
         "updatedAtEpoch": int(current_time.timestamp()),
         "servicePid": os.getpid(),
         "policySha256": hashlib.sha256(policy_bytes).hexdigest()[:16] if policy_bytes else "",
-        "minVMGeneration": int(policy.get("minVMGeneration", 0)) if isinstance(policy, dict) else 0,
-        "maxVMAgeDays": int(policy.get("maxVMAgeDays", 0)) if isinstance(policy, dict) else 0,
-        "vmGeneration": 0,
+        "maxVMAgeDays": int(policy.get("maxVMAgeDays", 30)) if isinstance(policy, dict) else 30,
         "vmAgeDays": -1,
         "vmCreatedAt": "",
         "vmStale": bool(vm_stale),
@@ -308,7 +307,6 @@ def write_health_status(
         "toolchainFingerprint": "",
     }
     if isinstance(vm_state, dict):
-        record["vmGeneration"] = int(vm_state.get("vmGeneration", 0) or 0)
         record["vmCreatedAt"] = str(vm_state.get("createdAt", ""))
         record["vmCpus"] = int(vm_state.get("vmCpus", 0) or 0)
         record["vmMemoryGiB"] = int(vm_state.get("vmMemoryGiB", 0) or 0)
@@ -479,6 +477,24 @@ def start_journal_stream(env, audit):
     return proc
 
 
+def purge_lima_image_cache(state_dir=STATE):
+    """Clear Colima and Lima base-image caches so VM rebuilds download a fresh guest OS image."""
+    state = Path(state_dir)
+    for cache_dir in (state / "cache", state / "home" / "Library" / "Caches" / "lima"):
+        if cache_dir.is_symlink():
+            cache_dir.unlink()
+            continue
+        if cache_dir.is_dir():
+            for child in cache_dir.iterdir():
+                if child.is_symlink() or child.is_file():
+                    child.unlink()
+                elif child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+    cache_root = state / "cache"
+    cache_root.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(cache_root, 0o700)
+
+
 def delete_stale_vm(env, audit, reason):
     audit.emit("vm_recreate", "info", reason=reason)
     subprocess.run(
@@ -491,6 +507,7 @@ def delete_stale_vm(env, audit, reason):
         timeout=90,
         check=False,
     )
+    purge_lima_image_cache(STATE)
     for marker in (STATE / "vm-state.json", STATE / "force-recreate"):
         try:
             marker.unlink()
@@ -498,7 +515,7 @@ def delete_stale_vm(env, audit, reason):
             pass
 
 
-def prepare_vm(env, policy_file, workspace_root, vm_gen, fp, expected_policy_bytes, vm_cpus, vm_memory_gib, vm_disk_gib):
+def prepare_vm(env, policy_file, workspace_root, fp, expected_policy_bytes, vm_cpus, vm_memory_gib, vm_disk_gib):
     deadline = time.monotonic() + 600
     prep_env = dict(env)
     prep_env["ASPIS_VM_CPUS"] = str(vm_cpus)
@@ -509,7 +526,6 @@ def prepare_vm(env, policy_file, workspace_root, vm_gen, fp, expected_policy_byt
         str(INSTALL / "service/prepare-vm.sh"),
         str(policy_file),
         workspace_root,
-        str(vm_gen),
         fp,
         str(STATE / "vm-state.json"),
     ]
@@ -559,7 +575,7 @@ def serve(env, gid, audit):
         policy_file.write_text(json.dumps(effective_policy, sort_keys=True) + "\n", encoding="utf-8")
 
         vm_cpus, vm_memory_gib, vm_disk_gib = effective_vm_resources(policy)
-        prepare_vm(env, policy_file, workspace_root, policy["minVMGeneration"], fp, expected, vm_cpus, vm_memory_gib, vm_disk_gib)
+        prepare_vm(env, policy_file, workspace_root, fp, expected, vm_cpus, vm_memory_gib, vm_disk_gib)
         if STOP.is_set() or read_policy(env) != expected:
             raise ValueError("forced policy changed during VM startup")
 
@@ -621,7 +637,7 @@ def serve(env, gid, audit):
                                 "info",
                                 reason="ready",
                                 policy_sha256=hashlib.sha256(expected).hexdigest()[:16],
-                                vm_generation=policy["minVMGeneration"],
+                                max_vm_age_days=policy.get("maxVMAgeDays", 30),
                             )
                             announced = True
                         elif now_mono >= deadline:

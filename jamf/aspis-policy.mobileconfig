@@ -64,7 +64,6 @@
                                         <string>GITLAB_TOKEN</string>
                                         <string>NPM_TOKEN</string>
                                     </array>
-                                    <key>MinVMGeneration</key><integer>1</integer>
                                     <key>MaxVMAgeDays</key><integer>30</integer>
                                     <key>VMCpus</key><integer>4</integer>
                                     <key>VMMemoryGiB</key><integer>8</integer>

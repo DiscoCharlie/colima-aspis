@@ -1,6 +1,6 @@
 #!/bin/sh
 # Package checksum-verified STOCK Colima, STOCK Lima, Docker CLI, Python, and
-# pre-staged Sysbox CE .deb for Apple Silicon macOS.
+# pre-staged Sysbox CE .deb for Apple Silicon macOS using toolchain-versions.json.
 # No forked virtualization binaries are built or patched.
 set -eu
 
@@ -25,17 +25,31 @@ if [ "$(/usr/bin/uname -sm)" != 'Darwin arm64' ]; then
     exit 1
 fi
 
-COLIMA_VERSION='v0.10.3'
-COLIMA_SHA256='980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34'
-LIMA_VERSION='2.2.1'
-LIMA_SHA256='9e9eacce88f37e185c346bad73aa6136f738d8cdf8c3bb23cd42b071824bc66e'
-DOCKER_CLI_VERSION='29.10.1'
-DOCKER_CLI_SHA256='16bb7878c5bf13dd8c25575bcb0328aec7781200e3442e15ddaa20c14f276be9'
-PYTHON_VERSION='3.13.18'
-PYTHON_TAG='20261201'
-PYTHON_SHA256='2b0c3a141c5af9ea19383ecfc42fd52158e9ef74cfdaf5a18050534436bf27b1'
-SYSBOX_VERSION='0.7.2'
-SYSBOX_SHA256='b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9'
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+manifest_src="$source_dir/toolchain-versions.json"
+[ -f "$manifest_src" ] || { printf 'Missing %s\n' "$manifest_src" >&2; exit 1; }
+
+read_manifest() {
+    python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d[sys.argv[2]][sys.argv[3]])' \
+        "$manifest_src" "$1" "$2"
+}
+
+COLIMA_VERSION=$(read_manifest colima version)
+COLIMA_URL=$(read_manifest colima url)
+COLIMA_SHA256=$(read_manifest colima sha256)
+LIMA_VERSION=$(read_manifest lima version)
+LIMA_URL=$(read_manifest lima url)
+LIMA_SHA256=$(read_manifest lima sha256)
+DOCKER_CLI_VERSION=$(read_manifest dockerCli version)
+DOCKER_CLI_URL=$(read_manifest dockerCli url)
+DOCKER_CLI_SHA256=$(read_manifest dockerCli sha256)
+PYTHON_VERSION=$(read_manifest python version)
+PYTHON_URL=$(read_manifest python url)
+PYTHON_SHA256=$(read_manifest python sha256)
+SYSBOX_VERSION=$(read_manifest sysbox version)
+SYSBOX_FILENAME=$(read_manifest sysbox filename)
+SYSBOX_URL=$(read_manifest sysbox url)
+SYSBOX_SHA256=$(read_manifest sysbox sha256)
 
 umask 022
 stage=$(/usr/bin/mktemp -d /tmp/aspis-toolchain-pkg.XXXXXX)
@@ -51,16 +65,11 @@ download() {
 }
 
 # Verify upstream publisher release digests before extraction.
-download "https://github.com/abiosoft/colima/releases/download/${COLIMA_VERSION}/colima-Darwin-arm64" \
-    "$COLIMA_SHA256" "$stage/colima-bin"
-download "https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}/lima-${LIMA_VERSION}-Darwin-arm64.tar.gz" \
-    "$LIMA_SHA256" "$stage/lima.tgz"
-download "https://download.docker.com/mac/static/stable/aarch64/docker-cli_${DOCKER_CLI_VERSION}.tgz" \
-    "$DOCKER_CLI_SHA256" "$stage/docker.tgz"
-download "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_TAG}/cpython-${PYTHON_VERSION}%2B${PYTHON_TAG}-aarch64-apple-darwin-install_only.tar.gz" \
-    "$PYTHON_SHA256" "$stage/python.tgz"
-download "https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/sysbox-ce_${SYSBOX_VERSION}.linux_arm64.deb" \
-    "$SYSBOX_SHA256" "$app/share/sysbox/sysbox-ce_${SYSBOX_VERSION}.linux_arm64.deb"
+download "$COLIMA_URL" "$COLIMA_SHA256" "$stage/colima-bin"
+download "$LIMA_URL" "$LIMA_SHA256" "$stage/lima.tgz"
+download "$DOCKER_CLI_URL" "$DOCKER_CLI_SHA256" "$stage/docker.tgz"
+download "$PYTHON_URL" "$PYTHON_SHA256" "$stage/python.tgz"
+download "$SYSBOX_URL" "$SYSBOX_SHA256" "$app/share/sysbox/$SYSBOX_FILENAME"
 
 /usr/bin/tar -xzf "$stage/lima.tgz" --no-same-owner --no-same-permissions -C "$app"
 /usr/bin/tar -xzf "$stage/docker.tgz" --no-same-owner --no-same-permissions -C "$stage/docker-cli"
@@ -68,7 +77,7 @@ download "https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION
 /usr/bin/install -m 0755 "$stage/colima-bin" "$app/bin/colima"
 /usr/bin/install -m 0755 "$stage/docker-cli/bin/docker" "$app/bin/docker"
 /usr/bin/install -m 0644 "$stage/docker-cli/doc/LICENSE" "$app/share/doc/docker-cli/LICENSE"
-/bin/chmod 0644 "$app/share/sysbox/sysbox-ce_${SYSBOX_VERSION}.linux_arm64.deb"
+/bin/chmod 0644 "$app/share/sysbox/$SYSBOX_FILENAME"
 /bin/ln -s ../python/bin/python3 "$app/bin/python3"
 
 # Verify Apple Silicon architecture on all host binaries.
@@ -105,17 +114,8 @@ case "$docker_version" in "Docker version ${DOCKER_CLI_VERSION},"*) ;; *) printf
 
 isolated_tool "$app/bin/python3" -I -c 'import ctypes, fcntl, grp, hashlib, json, pathlib, plistlib, pwd, select, socket, stat, subprocess, sys; assert pathlib.Path(sys.prefix).samefile(sys.argv[1])' "$app/python"
 
-# Record build manifest for auditability.
-cat > "$app/share/toolchain-manifest.json" <<JSON
-{
-  "colima": {"version": "${COLIMA_VERSION}", "sha256": "${COLIMA_SHA256}"},
-  "lima": {"version": "${LIMA_VERSION}", "sha256": "${LIMA_SHA256}"},
-  "dockerCli": {"version": "${DOCKER_CLI_VERSION}", "sha256": "${DOCKER_CLI_SHA256}"},
-  "python": {"version": "${PYTHON_VERSION}", "sha256": "${PYTHON_SHA256}"},
-  "sysboxDeb": {"version": "${SYSBOX_VERSION}", "sha256": "${SYSBOX_SHA256}"}
-}
-JSON
-/bin/chmod 0644 "$app/share/toolchain-manifest.json"
+# Install pinned manifest for runtime sysbox lookup and toolchain fingerprint tracking.
+/usr/bin/install -m 0644 "$manifest_src" "$app/share/toolchain-manifest.json"
 
 /usr/bin/find "$app" \( -type f -o -type d \) -exec /bin/chmod go-w {} +
 /usr/bin/xattr -cr "$app" 2>/dev/null || true
@@ -134,7 +134,7 @@ for expected in \
     ./bin/limactl \
     ./bin/docker \
     ./bin/python3 \
-    "./share/sysbox/sysbox-ce_${SYSBOX_VERSION}.linux_arm64.deb" \
+    "./share/sysbox/${SYSBOX_FILENAME}" \
     ./share/toolchain-manifest.json; do
     printf '%s\n' "$payload" | /usr/bin/grep -Fxq "$expected" || {
         printf 'Package payload is missing expected entry: %s\n' "$expected" >&2

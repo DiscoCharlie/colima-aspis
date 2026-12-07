@@ -12,7 +12,8 @@ printf '==> Validating Jamf configuration profile and LaunchDaemon plist\n'
 /usr/bin/plutil -lint jamf/org.example.colima.aspis.plist
 
 printf '==> Checking shell script syntax\n'
-for script in service/prepare-vm.sh jamf/activate-service.sh jamf/check-vm-freshness.sh \
+for script in service/prepare-vm.sh jamf/activate-service.sh \
+    jamf/self-service-rebuild.sh \
     jamf/build-policy-reader-pkg.sh jamf/build-toolchain-pkg.sh \
     jamf/build-service-pkg.sh verify.sh; do
     /bin/sh -n "$script"
@@ -20,6 +21,9 @@ done
 
 printf '==> Validating osquery health pack JSON\n'
 python3 -c 'import json; d=json.load(open("osquery/aspis-health.conf")); q=d.get("queries",{}); assert d.get("platform")=="darwin" and len(q)>=5 and "status IS NULL" in q["aspis_health_alert"]["query"]'
+
+printf '==> Validating toolchain-versions.json manifest\n'
+python3 -c 'import json, re; d=json.load(open("toolchain-versions.json")); assert all(k in d and d[k]["url"].startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", d[k]["sha256"]) for k in ("colima","lima","dockerCli","python","sysbox"))'
 
 printf '==> Validating policy-reader.swift against sample profile\n'
 swift policy-reader.swift --validate-profile jamf/aspis-policy.mobileconfig > /dev/null

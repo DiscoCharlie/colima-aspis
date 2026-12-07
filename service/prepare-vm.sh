@@ -3,16 +3,15 @@
 # Invoked only by the _aspis LaunchDaemon supervisor with private Colima state.
 set -eu
 
-[ "$#" -eq 5 ] || {
-    printf '%s\n' 'Usage: prepare-vm.sh POLICY_JSON WORKSPACE_ROOT VM_GENERATION TOOLCHAIN_FP VM_STATE_OUT' >&2
+[ "$#" -eq 4 ] || {
+    printf '%s\n' 'Usage: prepare-vm.sh POLICY_JSON WORKSPACE_ROOT TOOLCHAIN_FP VM_STATE_OUT' >&2
     exit 2
 }
 
 policy_json=$1
 workspace_root=$2
-vm_generation=$3
-toolchain_fp=$4
-vm_state_out=$5
+toolchain_fp=$3
+vm_state_out=$4
 
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 authz_bin="$source_dir/bin/aspis-authz-linux-arm64"
@@ -26,9 +25,21 @@ fi
 
 profile_dir="$COLIMA_HOME/aspis"
 profile_config="$profile_dir/colima.yaml"
-sysbox_version='0.7.2'
-sysbox_deb="sysbox-ce_${sysbox_version}.linux_arm64.deb"
-sysbox_sha256='b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9'
+
+# Resolve pinned Sysbox CE metadata from the installed toolchain manifest (or repo manifest).
+toolchain_manifest="$source_dir/toolchain/share/toolchain-manifest.json"
+if [ ! -f "$toolchain_manifest" ] && [ -f "$source_dir/toolchain-versions.json" ]; then
+    toolchain_manifest="$source_dir/toolchain-versions.json"
+fi
+if [ -f "$toolchain_manifest" ]; then
+    sysbox_deb=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sysbox"]["filename"])' "$toolchain_manifest")
+    sysbox_url=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sysbox"]["url"])' "$toolchain_manifest")
+    sysbox_sha256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sysbox"]["sha256"])' "$toolchain_manifest")
+else
+    sysbox_deb='sysbox-ce_0.7.2.linux_arm64.deb'
+    sysbox_url="https://github.com/nestybox/sysbox/releases/download/v0.7.2/${sysbox_deb}"
+    sysbox_sha256='b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9'
+fi
 prestaged_sysbox="$source_dir/toolchain/share/sysbox/$sysbox_deb"
 
 vm_cpus=${ASPIS_VM_CPUS:-4}
@@ -82,7 +93,7 @@ fi
 
 colima start aspis --template=false --activate=false --ssh-config=false --ssh-agent=false
 
-# Install checksum-pinned Sysbox CE and nftables on first VM boot (prefer pre-staged local .deb).
+# Install checksum-pinned Sysbox CE, nftables, and guest OS updates on first VM boot.
 if [ ! -f "$profile_dir/aspis-runtime-ready" ]; then
     if [ -f "$prestaged_sysbox" ] && [ ! -L "$prestaged_sysbox" ]; then
         deb_source=$prestaged_sysbox
@@ -90,11 +101,12 @@ if [ ! -f "$profile_dir/aspis-runtime-ready" ]; then
         deb_source=$(mktemp "$TMPDIR/sysbox.XXXXXX")
         trap 'rm -f "$deb_source"' EXIT
         /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 -o "$deb_source" \
-            "https://github.com/nestybox/sysbox/releases/download/v${sysbox_version}/${sysbox_deb}"
+            "$sysbox_url"
     fi
     printf '%s  %s\n' "$sysbox_sha256" "$deb_source" | /usr/bin/shasum -a 256 -c -
     guest sh -c 'cat > "/tmp/$1"' sh "$sysbox_deb" < "$deb_source"
     guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -q update
+    guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -qy -o Dpkg::Options::=--force-confold upgrade
     guest sudo env DEBIAN_FRONTEND=noninteractive apt-get -qy install nftables "/tmp/$sysbox_deb"
     guest rm -f "/tmp/$sysbox_deb"
 
@@ -317,13 +329,12 @@ if [ -f "$vm_state_out" ]; then
     fi
 fi
 
-python3 - "$vm_state_out" "$vm_generation" "$toolchain_fp" "$workspace_root" "$created_at" "$colima_ver" "$lima_ver" "$docker_ver" "$sysbox_ver" "$vm_cpus" "$vm_memory_gib" "$vm_disk_gib" <<'PY'
+python3 - "$vm_state_out" "$toolchain_fp" "$workspace_root" "$created_at" "$colima_ver" "$lima_ver" "$docker_ver" "$sysbox_ver" "$vm_cpus" "$vm_memory_gib" "$vm_disk_gib" <<'PY'
 import json, sys
 from pathlib import Path
 
-out, gen, fp, ws, created, colima_v, lima_v, docker_v, sysbox_v, cpus, mem_gib, disk_gib = sys.argv[1:]
+out, fp, ws, created, colima_v, lima_v, docker_v, sysbox_v, cpus, mem_gib, disk_gib = sys.argv[1:]
 payload = {
-    "vmGeneration": int(gen),
     "toolchainFingerprint": fp,
     "workspaceRoot": ws,
     "createdAt": created,

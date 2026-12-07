@@ -47,11 +47,10 @@ class ManagedServiceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 aspis_service.validate_workspace_root(str(wrong_suffix), "workspace")
 
-    def test_vm_freshness_checks_generation_age_workspace_and_toolchain(self):
+    def test_vm_freshness_checks_age_workspace_toolchain_and_disk(self):
         now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
-        policy = {"minVMGeneration": 2, "maxVMAgeDays": 30}
+        policy = {"maxVMAgeDays": 30}
         base_state = {
-            "vmGeneration": 2,
             "toolchainFingerprint": "abcd1234",
             "workspaceRoot": "/Users/alice/workspace",
             "createdAt": (now - timedelta(days=5)).isoformat().replace("+00:00", "Z"),
@@ -63,15 +62,7 @@ class ManagedServiceTests(unittest.TestCase):
         self.assertFalse(stale)
         self.assertEqual(reason, "fresh")
 
-        # Outdated generation (e.g. CVE advisory bump).
-        old_gen = dict(base_state, vmGeneration=1)
-        stale, reason = aspis_service.evaluate_vm_freshness(
-            old_gen, policy, "/Users/alice/workspace", "abcd1234", now=now
-        )
-        self.assertTrue(stale)
-        self.assertEqual(reason, "vm_generation_outdated")
-
-        # Exceeded age (monthly rotation).
+        # Exceeded age (30-day rebuild threshold).
         old_age = dict(base_state, createdAt=(now - timedelta(days=31)).isoformat().replace("+00:00", "Z"))
         stale, reason = aspis_service.evaluate_vm_freshness(
             old_age, policy, "/Users/alice/workspace", "abcd1234", now=now
@@ -110,6 +101,38 @@ class ManagedServiceTests(unittest.TestCase):
         self.assertFalse(stale)
         self.assertEqual(reason, "fresh")
 
+    def test_purge_lima_image_cache_clears_colima_and_lima_caches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            colima_cache = state / "cache" / "lima-download"
+            colima_cache.mkdir(parents=True)
+            (colima_cache / "ubuntu.qcow2").write_bytes(b"stale-image")
+
+            lima_cache = state / "home" / "Library" / "Caches" / "lima" / "download"
+            lima_cache.mkdir(parents=True)
+            (lima_cache / "base.img").write_bytes(b"stale-lima-image")
+
+            aspis_service.purge_lima_image_cache(state)
+
+            self.assertTrue((state / "cache").is_dir())
+            self.assertEqual(list((state / "cache").iterdir()), [])
+            self.assertEqual(list((state / "home" / "Library" / "Caches" / "lima").iterdir()), [])
+
+    def test_toolchain_fingerprint_changes_when_manifest_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            colima = root / "colima"
+            lima = root / "limactl"
+            authz = root / "aspis-authz-linux-arm64"
+            manifest = root / "toolchain-manifest.json"
+            for f in (colima, lima, authz):
+                f.write_bytes(b"binary")
+            manifest.write_text('{"sysbox":{"version":"0.7.2"}}\n', encoding="utf-8")
+            fp1 = aspis_service.toolchain_fingerprint(colima, lima, authz, manifest)
+            manifest.write_text('{"sysbox":{"version":"0.7.3"}}\n', encoding="utf-8")
+            fp2 = aspis_service.toolchain_fingerprint(colima, lima, authz, manifest)
+            self.assertNotEqual(fp1, fp2)
+
     def test_effective_vm_resources_clamps_to_host_limits(self):
         # Small 8-core / 16 GiB Mac requesting 8 CPUs and 16 GiB RAM gets clamped safely.
         cpus, mem, disk = aspis_service.effective_vm_resources(
@@ -131,21 +154,20 @@ class ManagedServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log_file = Path(tmp) / "aspis-audit.jsonl"
             audit = aspis_service.AuditLogger(log_path=log_file, mirror_syslog=False)
-            audit.emit("service_ready", "info", reason="ready", vm_generation=2)
+            audit.emit("service_ready", "info", reason="ready", max_vm_age_days=30)
             lines = log_file.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             entry = json.loads(lines[0])
             self.assertEqual(entry["component"], "supervisor")
             self.assertEqual(entry["event"], "service_ready")
             self.assertEqual(entry["decision"], "info")
-            self.assertEqual(entry["vm_generation"], 2)
+            self.assertEqual(entry["max_vm_age_days"], 30)
 
     def test_write_health_status_emits_plist_and_json_for_osquery(self):
         with tempfile.TemporaryDirectory() as tmp:
             now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
-            policy = {"minVMGeneration": 2, "maxVMAgeDays": 30}
+            policy = {"maxVMAgeDays": 30}
             vm_state = {
-                "vmGeneration": 2,
                 "toolchainFingerprint": "abcd1234",
                 "createdAt": (now - timedelta(days=7)).isoformat().replace("+00:00", "Z"),
                 "vmCpus": 6,

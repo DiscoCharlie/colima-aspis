@@ -1,0 +1,67 @@
+name: Update Toolchain Versions
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-toolchain:
+    name: Check & Verify Upstream Toolchain Updates
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Check upstream releases (Colima, Lima, Docker CLI, Sysbox CE)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/update-toolchain.py --write
+
+      - name: Detect manifest changes
+        id: diff
+        run: |
+          if git diff --quiet toolchain-versions.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff toolchain-versions.json
+          fi
+
+      - name: Verify updated toolchain package & full suite
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          sh verify.sh
+          pkg=$(mktemp -u /tmp/AspisToolchain-ci.XXXXXX).pkg
+          trap 'rm -f "$pkg"' EXIT
+          sh jamf/build-toolchain-pkg.sh "$pkg"
+
+      - name: Open or update pull request
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          branch="chore/update-toolchain"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add toolchain-versions.json
+          git commit -m "Update pinned toolchain versions"
+          git push --force origin "$branch"
+          if ! gh pr view "$branch" > /dev/null 2>&1; then
+            gh pr create \
+              --title "Update pinned Aspis toolchain versions" \
+              --body "Automated weekly check of stock Colima, Lima, Docker CLI, and Sysbox CE releases. Verified with \`sh verify.sh\` and \`jamf/build-toolchain-pkg.sh\` on Apple Silicon." \
+              --head "$branch" \
+              --base main
+          fi

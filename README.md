@@ -22,7 +22,7 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 
 - **Stock upstream virtualization**: Uses checksum-verified stock Colima and stock Lima binaries—no forked Lima or `gvisor-tap-vsock` builds—so upstream security patches apply cleanly.
 - **Native Docker Engine AuthZ enforcement**: Replaces custom HTTP API proxying with a Docker Engine AuthZ plugin (`authz/main.go`) running inside the VM. Standard workflows (`docker build`, `docker compose`, `docker exec`, bridge networking, named volumes, port publishing) pass natively while escape flags, unauthorized mounts, sensitive credentials, unapproved pulls, and public pushes are hard-blocked.
-- **Managed lifecycle & patching**: Tracks VM generation, toolchain fingerprint, and age in `vm-state.json` and automatically deletes and recreates stale VMs on a monthly schedule or immediately upon CVE advisories.
+- **Managed lifecycle & patching**: Exposes a **Jamf Self Service** rebuild policy (`jamf/self-service-rebuild.sh`) so Jamf Pro's native deferral countdown prompts developers before enforcing a scheduled rebuild, backed by a configurable `MaxVMAgeDays` backstop (default 30 days) in the policy plist.
 - **Explicit security boundaries**: Documents clearly what the container runtime enforces and which companion endpoint, identity, registry, and SIEM controls complete the model.
 
 ## Security Controls & Boundaries
@@ -64,15 +64,16 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 
 ### 4. Automated VM Lifecycle & Patching
 
-- `service/prepare-vm.sh` stamps `/private/var/db/aspis/vm-state.json` with `vmGeneration`, `toolchainFingerprint`, `workspaceRoot`, `createdAt`, and guest/host component versions.
-- Both the LaunchDaemon supervisor (`service/aspis-service.py`) and the scheduled Jamf maintenance script (`jamf/check-vm-freshness.sh`) evaluate VM freshness against `MinVMGeneration` and `MaxVMAgeDays`.
-- On scheduled monthly rotation, toolchain upgrade, or an immediate CVE advisory (bumping `MinVMGeneration` in Jamf or passing `--force`), Aspis cleanly deletes and recreates the VM from current stock binaries and base images. Developer source code in `~/workspace` lives on the host and is unaffected.
+- `service/prepare-vm.sh` stamps `/private/var/db/aspis/vm-state.json` with `createdAt`, `toolchainFingerprint`, `workspaceRoot`, effective VM sizing, and guest/host component versions.
+- **Jamf Self Service rebuild with native countdown enforcement**: Publish `jamf/self-service-rebuild.sh` as a Jamf Pro Self Service policy with Jamf's built-in **User Interaction** deferral countdown so developers can trigger a rebuild at a convenient time before Jamf enforces it at the deadline. `MaxVMAgeDays` (configurable in `jamf/aspis-policy.mobileconfig`, default `30` days) serves as the LaunchDaemon backstop if a VM ages past the policy limit.
+- Every rebuild deletes the VM, **purges the Colima/Lima base-image cache** so Lima downloads a fresh upstream guest image, applies guest OS updates (`apt-get upgrade`), and installs the pinned Sysbox CE package. Developer source code in `~/workspace` lives on the host and is unaffected.
+- **Automated toolchain version updates**: `toolchain-versions.json` is the single source of truth for stock `colima`, `lima`, `docker-cli`, `python`, and `sysbox-ce` digests. A scheduled GitHub Actions workflow (`.github/workflows/update-toolchain.yml`, running `scripts/update-toolchain.py`) checks upstream releases weekly, verifies SHA-256 digests and `AspisToolchain.pkg` build checks on Apple Silicon, and opens a PR so updated signed packages can be rolled out through Jamf Pro / Jamf Self Service without weakening host-side root ownership or code signing.
 
 ### 5. MDM Distribution, EDR / osquery Inventory & SIEM Alerting
 
 - **Configuration & tamper monitoring**: Distribute `jamf/aspis-policy.mobileconfig` via Jamf Pro forced preferences and monitor `/Library/Application Support/Aspis`, `/Library/LaunchDaemons/org.example.colima.aspis.plist`, and `/private/var/db/aspis` with EDR file-integrity and process-monitoring rules (alerting SecOps on unauthorized edits or unmanaged runtime execution).
 - **Health & inventory via osquery**: `service/aspis-service.py` publishes an atomic, secret-free health snapshot to `/private/var/db/aspis-status/status.plist` (and `status.json`), refreshed on every state transition and every 60 seconds while healthy. Run [osquery/aspis-health.conf](osquery/aspis-health.conf) through scheduled osquery packs or EDR live-query integrations to monitor:
-  - Service status, heartbeat freshness (`updatedAtEpoch`), VM generation, VM age, sizing, and guest/host versions (`plist` table)
+  - Service status, heartbeat freshness (`updatedAtEpoch`), VM age, sizing, and guest/host versions (`plist` table)
   - Forced Jamf `AspisPolicy` presence (`managed_policies` table)
   - LaunchDaemon integrity (`launchd` table) and binary SHA-256 integrity (`file` + `hash` tables)
   - Unmanaged container runtimes running outside `/Library/Application Support/Aspis/toolchain` (`processes` table)
@@ -88,8 +89,10 @@ Stock Colima / Lima VM (Apple Virtualization Framework, ~/workspace virtiofs mou
 | `service/aspis-service.py` | `_aspis` LaunchDaemon supervisor, workspace validator, VM freshness manager, and audit streamer. |
 | `service/socket-relay.py` | Thin peer-authenticated Unix socket relay exposing `/private/var/db/aspis-gateway/docker.sock`. |
 | `service/prepare-vm.sh` | Provisions stock Colima VM with Sysbox CE, `aspis-authz`, BuildKit hardening, and `vm-state.json`. |
-| `jamf/` | Configuration profile, LaunchDaemon plist, activation, VM freshness script, and `.pkg` builders. |
-| `osquery/aspis-health.conf` | osquery pack for service health, VM age/generation, MDM policy, binary hashes, and unmanaged runtime detection. |
+| `toolchain-versions.json` | Single source of truth for pinned stock Colima, Lima, Docker CLI, Python, and Sysbox CE versions and SHA-256 digests. |
+| `scripts/update-toolchain.py` | Checks official upstream releases for Colima, Lima, Docker CLI, and Sysbox CE and updates `toolchain-versions.json`. |
+| `jamf/` | Configuration profile, LaunchDaemon plist, activation script, and `.pkg` builders. |
+| `osquery/aspis-health.conf` | osquery pack for service health, VM age, MDM policy, binary hashes, and unmanaged runtime detection. |
 | `tests/` | Python unit tests for the policy reader, supervisor lifecycle/workspace checks, and socket relay. |
 | `verify.sh` | Local developer & security verification harness (unit tests + optional disposable VM check). |
 

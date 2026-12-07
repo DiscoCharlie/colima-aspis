@@ -44,7 +44,6 @@ let allowedPolicyKeys: Set<String> = [
     "WorkspaceSubpath",
     "DeniedMountSubpaths",
     "DeniedEnvPatterns",
-    "MinVMGeneration",
     "MaxVMAgeDays",
     "VMCpus",
     "VMMemoryGiB",
@@ -251,12 +250,7 @@ func writeNormalizedPolicy(_ value: Any?) {
     guard let version = isStrictInteger(policy["Version"]), version == 1 else {
         reject("\(policyKey).Version must be integer 1.")
     }
-    guard let minVMGen = isStrictInteger(policy["MinVMGeneration"]), minVMGen >= 1 else {
-        reject("\(policyKey).MinVMGeneration must be an integer >= 1.")
-    }
-    guard let maxVMAgeDays = isStrictInteger(policy["MaxVMAgeDays"]), (1...365).contains(maxVMAgeDays) else {
-        reject("\(policyKey).MaxVMAgeDays must be an integer between 1 and 365.")
-    }
+    let maxVMAgeDays = parseOptionalInt(policy, key: "MaxVMAgeDays", defaultValue: 30, range: 1...365)
 
     let allowPull = normalizeRegistryList(policy["AllowedPullRegistries"], field: "AllowedPullRegistries", required: true, allowPublic: true)
     let allowPush = normalizeRegistryList(policy["AllowedPushRegistries"], field: "AllowedPushRegistries", required: false, allowPublic: false)
@@ -291,7 +285,6 @@ func writeNormalizedPolicy(_ value: Any?) {
         "workspaceSubpath": workspaceSubpath,
         "deniedMountSubpaths": deniedMounts,
         "deniedEnvPatterns": deniedEnvs,
-        "minVMGeneration": minVMGen,
         "maxVMAgeDays": maxVMAgeDays,
         "vmCpus": vmCpus,
         "vmMemoryGiB": vmMemoryGiB,
