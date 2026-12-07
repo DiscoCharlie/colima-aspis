@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>org.example.colima.aspis.policy.profile</string>
+    <key>PayloadUUID</key><string>7A4F9E3D-44C2-4D9E-9A71-8F52E0A6C1B0</string>
+    <key>PayloadDisplayName</key><string>Aspis Managed Container Policy</string>
+    <key>PayloadDescription</key><string>Enforces private corporate registry pulls, blocks public registry pushes, restricts workspace mounts and credentials, and sets VM rotation thresholds for Aspis.</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>PayloadIdentifier</key><string>org.example.colima.aspis.policy.preferences</string>
+            <key>PayloadUUID</key><string>3E8C1A9B-52D4-4B7A-8E11-2D6F0C3B4E92</string>
+            <key>PayloadDisplayName</key><string>Aspis Policy Preferences</string>
+            <key>PayloadContent</key>
+            <dict>
+                <key>org.example.colima.aspis</key>
+                <dict>
+                    <key>Forced</key>
+                    <array>
+                        <dict>
+                            <key>mcx_preference_settings</key>
+                            <dict>
+                                <key>AspisPolicy</key>
+                                <dict>
+                                    <key>Version</key><integer>1</integer>
+                                    <key>AllowedPullRegistries</key>
+                                    <array>
+                                        <string>123456789012.dkr.ecr.eu-west-1.amazonaws.com</string>
+                                    </array>
+                                    <key>AllowedPushRegistries</key>
+                                    <array/>
+                                    <key>DaemonProxyHosts</key>
+                                    <array>
+                                        <string>123456789012.dkr.ecr.eu-west-1.amazonaws.com</string>
+                                        <string>prod-eu-west-1-starport-layer-bucket.s3.eu-west-1.amazonaws.com</string>
+                                    </array>
+                                    <key>WorkspaceSubpath</key><string>workspace</string>
+                                    <key>DeniedMountSubpaths</key>
+                                    <array>
+                                        <string>.aws</string>
+                                        <string>.docker</string>
+                                        <string>.git-credentials</string>
+                                        <string>.gnupg</string>
+                                        <string>.kube</string>
+                                        <string>.netrc</string>
+                                        <string>.npmrc</string>
+                                        <string>.pypirc</string>
+                                        <string>.ssh</string>
+                                    </array>
+                                    <key>DeniedEnvPatterns</key>
+                                    <array>
+                                        <string>AWS_ACCESS_KEY_ID</string>
+                                        <string>AWS_SECRET_ACCESS_KEY</string>
+                                        <string>AWS_SESSION_TOKEN</string>
+                                        <string>DOCKER_AUTH_CONFIG</string>
+                                        <string>GH_TOKEN</string>
+                                        <string>GITHUB_TOKEN</string>
+                                        <string>GITLAB_TOKEN</string>
+                                        <string>NPM_TOKEN</string>
+                                    </array>
+                                    <key>MinVMGeneration</key><integer>1</integer>
+                                    <key>MaxVMAgeDays</key><integer>30</integer>
+                                    <key>AllowImageLoad</key><false/>
+                                </dict>
+                            </dict>
+                        </dict>
+                    </array>
+                </dict>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>

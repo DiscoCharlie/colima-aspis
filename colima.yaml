@@ -1,12 +1,14 @@
 arch: aarch64
 vmType: vz
-cpu: 2
-memory: 2
-disk: 8
-rootDisk: 12
+mountType: virtiofs
+cpu: 4
+memory: 8
+disk: 60
+rootDisk: 20
 runtime: docker
 autoActivate: false
 sshConfig: false
 forwardAgent: false
-portForwarder: none
-mounts: null
+network:
+  address: false
+mounts: []
