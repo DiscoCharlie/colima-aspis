@@ -5,14 +5,14 @@
     "sha256": "980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34"
   },
   "lima": {
-    "version": "2.2.1",
-    "url": "https://github.com/lima-vm/lima/releases/download/v2.2.1/lima-2.2.1-Darwin-arm64.tar.gz",
-    "sha256": "9e9eacce88f37e185c346bad73aa6136f738d8cdf8c3bb23cd42b071824bc66e"
+    "version": "2.3.1",
+    "url": "https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-arm64.tar.gz",
+    "sha256": "79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1"
   },
   "dockerCli": {
-    "version": "29.10.1",
-    "url": "https://download.docker.com/mac/static/stable/aarch64/docker-cli_29.10.1.tgz",
-    "sha256": "16bb7878c5bf13dd8c25575bcb0328aec7781200e3442e15ddaa20c14f276be9"
+    "version": "29.10.2",
+    "url": "https://download.docker.com/mac/static/stable/aarch64/docker-cli_29.10.2.tgz",
+    "sha256": "ea085271f99180b394de929d94f4962ee8d11c86bd18372ded0c5ae43f70ba72"
   },
   "python": {
     "version": "3.13.18",
